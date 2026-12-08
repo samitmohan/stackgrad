@@ -88,7 +88,7 @@ Embedding -> Block x L -> RMSNorm -> head -> logits
   |  each op calls _apply(): records, runs nothing     stackgrad/tensor.py:56
   v
 lazy graph of mlops Functions                 stackgrad/mlops.py
-  |  reading .data / .numpy() / .backward() calls Tensor.realize()   stackgrad/tensor.py:149
+  |  reading .data / .numpy() / .backward() calls Tensor.realize()   stackgrad/lazy.py:22
   v
 backend module xp: numpy | mlx | cupy         stackgrad/backend/{cpu,metal,cuda}.py
   |
@@ -136,13 +136,14 @@ kernel).
 
 Code:
 
-- `stackgrad/tensor.py:56-71`: `_apply` records an op and decides `requires_grad`.
-- `stackgrad/tensor.py:74-78`: `_broadcast` expands only inputs that need a gradient.
-- `stackgrad/tensor.py:343-373`: `backward`, iterative topological sort, then the reverse walk.
-- `stackgrad/mlops.py:37-43`: `unbroadcast`, the sum that undoes broadcasting.
-- `stackgrad/mlops.py:114-121`: `Mul`; `stackgrad/mlops.py:282-298`: `Matmul`.
-- `stackgrad/functional.py:26-36`: softmax and log-softmax with a detached max.
-- `stackgrad/tensor.py:9-26`: `no_grad`, thread-local.
+- `stackgrad/tensor.py:56-72`: `_apply` records an op and decides `requires_grad`.
+- `stackgrad/tensor.py:75-79`: `_broadcast` expands only inputs that need a gradient.
+- `stackgrad/tensor.py:82-93`: `toposort`, iterative, shared by `backward` and `realize`.
+- `stackgrad/tensor.py:281-304`: `backward`, the reverse walk.
+- `stackgrad/mlops.py:42-48`: `unbroadcast`, the sum that undoes broadcasting.
+- `stackgrad/mlops.py:125-133`: `Mul`; `stackgrad/mlops.py:303-322`: `Matmul`.
+- `stackgrad/functional.py:28-41`: softmax and log-softmax, the max taken under `no_grad`.
+- `stackgrad/tensor.py:8-25`: `no_grad`, thread-local.
 
 Numbers:
 
@@ -151,48 +152,49 @@ Numbers:
 
 ??? question "Walk me through what happens when you call loss.backward()."
     First it checks the loss is a scalar and that something in the graph requires a gradient
-    (`stackgrad/tensor.py:345-346`). Then it does an iterative depth-first search from the loss over parents that need
-    gradients, appending each node after its inputs, which gives a topological order (`tensor.py:349-357`). It's
+    (`stackgrad/tensor.py:283-284`). Then it does an iterative depth-first search from the loss over parents that need
+    gradients, appending each node after its inputs, which gives a topological order (`toposort`, `tensor.py:82-93`). It's
     iterative so a deep graph can't hit Python's recursion limit. It seeds the loss's gradient with ones and walks the
     order in reverse. Each node hands its gradient to its Function's `backward`, gets one gradient per parent, and adds
     it to that parent's `.grad`. Intermediate grads are freed once passed on, unless you ask to keep them.
 
 ??? question "Whiteboard: derive Mul's backward, then Matmul's."
     For `z = x * y` elementwise, `dz/dx = y` and `dz/dy = x`. If the gradient arriving at z is g, the chain rule gives
-    `g * y` for x and `g * x` for y. That's `stackgrad/mlops.py:119-121`, and it skips a side that doesn't need a gradient.
+    `g * y` for x and `g * x` for y. That's `stackgrad/mlops.py:131-133`, and it skips a side that doesn't need a gradient.
 
     For `Z = X @ W` with X (m, k), W (k, n), Z (m, n): each `Z[i,j] = sum_k X[i,k] W[k,j]`, so
     `dL/dX[i,k] = sum_j G[i,j] W[k,j]`, which is `G @ W.T`, shape (m, n)(n, k) = (m, k). And
     `dL/dW = X.T @ G`, (k, m)(m, n) = (k, n). Check: the gradient always has its input's shape. Batched inputs then get
-    `unbroadcast` back to their own shape (`mlops.py:287-289`). One forward matmul costs two backward matmuls, which is
+    `unbroadcast` back to their own shape (`mlops.py:309-311`). One forward matmul costs two backward matmuls, which is
     why a backward pass costs about twice a forward.
 
 ??? question "Why does backward add gradients with `parent.grad + grad` and never `+=`?"
-    `Add.backward` returns the same gradient array to both parents (`mlops.py:110-111`). An in-place `+=` on one parent's
-    grad would mutate the array the other parent also holds. The comment at `tensor.py:372` says so. A tensor used in
+    `Add.backward` returns the same gradient array to both parents (`mlops.py:121-122`). An in-place `+=` on one parent's
+    grad would mutate the array the other parent also holds. The comment at `tensor.py:303` says so. A tensor used in
     two places needs the sum of both incoming gradients, which the out-of-place add gives.
 
 ??? question "How do you handle broadcasting in the backward pass?"
     Two pieces. Before a binary op, `_broadcast` expands only the inputs that require a gradient to the output shape
-    (`tensor.py:74-78`). Constants broadcast for free inside NumPy. Expand's backward is `unbroadcast`: sum away the
-    leading dims that were added, then sum with keepdims over every axis that was size 1 (`mlops.py:37-43`). Intuition:
+    (`tensor.py:75-79`). Constants broadcast for free inside NumPy. Expand's backward is `unbroadcast`: sum away the
+    leading dims that were added, then sum with keepdims over every axis that was size 1 (`mlops.py:42-48`). Intuition:
     if one bias value fed 32 rows, it collects the 32 rows' gradients.
 
 ??? question "Why is Sigmoid a primitive when it's 1 / (1 + exp(-x))?"
     Composed from Exp and Recip, a very negative x makes `exp(-x)` overflow to inf, and the backward multiplies
     something by that inf and something by zero, giving `0 * inf = nan`. As one primitive the backward is
-    `grad * s * (1 - s)` on the saved output, which stays finite (`mlops.py:73-80`). The CPU forward also silences the
+    `grad * s * (1 - s)` on the saved output, which stays finite (`mlops.py:81-89`). The CPU forward also silences the
     harmless overflow warning, since `1 / inf = 0` is the right answer (`backend/cpu.py:84-87`).
 
 ??? question "Max with ties: where does the gradient go?"
     It splits in equal shares. The backward builds a mask of positions equal to the max and divides by the count
-    (`mlops.py:170-176`). Any split that sums to the incoming gradient is a valid subgradient. An even split matches what
+    (`mlops.py:184-190`). Any split that sums to the incoming gradient is a valid subgradient. An even split matches what
     a finite-difference check sees when tied inputs move together.
 
 ??? question "Why doesn't softmax's subtracted max need a gradient?"
     Softmax is shift-invariant: `softmax(x - c) = softmax(x)` for any constant c, so the output's derivative with respect
-    to c is zero. I `detach()` the max (`functional.py:29`), which saves building and walking a Max backward for a term
-    that contributes nothing.
+    to c is zero. I take the max under `no_grad()` (`functional.py:30-31`), which saves building and walking a Max backward for a
+    term that contributes nothing. It used to call `detach()`, which reads `.data`, so building a softmax ran the whole
+    graph above it early; `tests/lazy.py` now checks that building one runs nothing.
 
 ??? question "How do you know your gradients are right?"
     Two independent checks. Finite differences: nudge each input by h = 1e-5 up and down and compare the slope with
@@ -203,7 +205,7 @@ Numbers:
 
 ??? question "What does the new requires_grad assertion in backward catch?"
     `backward()` on a tensor whose graph has nothing that requires a gradient now raises a clear error
-    (`tensor.py:346`). Before, it walked an empty graph and filled nothing, so you'd find out later when `.grad` was
+    (`tensor.py:284`). Before, it walked an empty graph and filled nothing, so you'd find out later when `.grad` was
     None. I checked it: `(Tensor([1.0, 2.0]) * 2).sum().backward()` raises "nothing this tensor depends on has
     requires_grad=True". One side effect to know: activation checkpointing around a block with no trainable weights and
     an input without grad now raises too, since `checkpoint` marks its output as requiring grad
@@ -212,7 +214,7 @@ Numbers:
 ??? question "Why is no_grad thread-local?"
     It began as one global flag. While the chat engine's thread sat inside `no_grad`, another request thread built a
     model, which came out with `requires_grad=False` everywhere and stayed cached with frozen random weights. Now the
-    flag lives in a `threading.local()` (`tensor.py:9`). Anything global in a server breaks on the second request.
+    flag lives in a `threading.local()` (`tensor.py:8`). Anything global in a server breaks on the second request.
 
 ??? question "Why not use PyTorch's autograd, or JAX?"
     The project's goal was writing every piece, and PyTorch, tiktoken and transformers are test oracles only, never
@@ -235,20 +237,20 @@ The design decision for fusion is the shortcut over tinygrad's compiler. tinygra
 generates Metal or CUDA source. stackgrad finds runs of consecutive elementwise nodes and hands each run to the backend's
 `fuse`, which is `mx.compile` on Metal and the identity on CPU and CUDA. All math still lives in `mlops.py`.
 
-A node joins a run when four things hold (`stackgrad/tensor.py:85-88`): autograd isn't recording it (`_ctx is None`),
-the profiler is off, its op is in `_FUSABLE` (elementwise ops plus Expand and Reshape), and its output has at least
+A node joins a run when four things hold (`stackgrad/lazy.py:15-19`): autograd isn't recording it (`_ctx is None`),
+the profiler is off, its op is in `FUSABLE` (elementwise ops plus Expand and Reshape), and its output has at least
 2^16 = 65,536 elements. The fused function is cached by the run's structure (op types, kwargs, which inputs come from
 inside the run, dtypes), so a decode step that rebuilds the same graph reuses one compiled function.
 
 Code:
 
-- `stackgrad/tensor.py:56-71`: `_apply` builds `_lazy = (ctx, kwargs, inputs)` with the output shape and dtype.
-- `stackgrad/mlops.py:20-29`: default `out_shape` (broadcast) and `out_dtype` (promotion probe).
-- `stackgrad/tensor.py:149-184`: `realize`: post-order DFS, runs, `needed`, freeing, execution.
-- `stackgrad/tensor.py:81-124`: `_FUSABLE`, `_fusable`, `_store`, `_realize_fused`, `_fused` (lru_cache).
+- `stackgrad/tensor.py:56-72`: `_apply` builds `_lazy = (op, kwargs, inputs)` with the output shape and dtype.
+- `stackgrad/mlops.py:23-32`: default `out_shape` (broadcast) and `out_dtype` (promotion probe).
+- `stackgrad/lazy.py:22-50`: `realize`: `toposort`, runs, `needed`, freeing, execution.
+- `stackgrad/lazy.py:10-98`: `FUSABLE`, `fusable`, `realize_one`, `realize_fused`, `fused` (lru_cache), `store`.
 - `stackgrad/backend/metal.py:85`: `fuse = mx.compile`; `stackgrad/backend/cpu.py:79-81`: identity;
   `stackgrad/backend/cuda.py:24`: identity, marked as a shortcut.
-- `tests/lazy.py:90-131`: fused equals unfused, the structure cache hits, a training step is bitwise equal.
+- `tests/lazy.py:91-132`: fused equals unfused, the structure cache hits, a training step is bitwise equal.
 
 Numbers:
 
@@ -261,28 +263,28 @@ Numbers:
 
 ??? question "What does lazy mean in stackgrad, and what triggers execution?"
     `_apply` builds the op's context, computes the output shape and dtype from the inputs' shapes and dtypes, and returns
-    a tensor with `_buf = None` and `_lazy` set (`tensor.py:56-71`). Nothing runs. Reading `.data`, `.numpy()`,
-    `.item()`, printing, `.backward()`, or `.realize()` runs the graph (`tensor.py:138-143`). An op nobody reads never
+    a tensor with `_buf = None` and `_lazy` set (`tensor.py:56-72`). Nothing runs. Reading `.data`, `.numpy()`,
+    `.item()`, printing, `.backward()`, or `.realize()` runs the graph (`tensor.py:107-112`). An op nobody reads never
     runs.
 
 ??? question "Why does every primitive declare out_shape and out_dtype?"
     The next op is recorded before this one runs, so it needs this op's shape and dtype from metadata alone. Each
-    Function states them, and `_store` asserts that the computed array matches what was recorded
-    (`tensor.py:91-97`). Index is the interesting one: it indexes a zero-stride stand-in array of the input's shape,
-    so NumPy's own indexing rules compute the result shape without touching data (`mlops.py:230-240`). A related rule:
+    Function states them, and `store` asserts that the computed array matches what was recorded
+    (`lazy.py:92-98`). Index is the interesting one: it indexes a zero-stride stand-in array of the input's shape,
+    so NumPy's own indexing rules compute the result shape without touching data (`mlops.py:247-259`). A related rule:
     composite ops must read `.shape` and `.dtype`, never `.data`, or they run the graph early. `mean` computes its scale
-    from shapes for that reason (`tensor.py:257-261`).
+    from shapes for that reason (`tensor.py:195-199`).
 
 ??? question "Walk me through realize's fusion."
-    Step one, a post-order DFS gives every unrealized node after its inputs (`tensor.py:151-159`). Step two, walk that
-    order and group consecutive fusable nodes into runs; anything else is a run of one (`tensor.py:160-165`). Step three,
+    Step one, a post-order DFS gives every unrealized node after its inputs (`toposort`, called at `lazy.py:27`). Step two, walk that
+    order and group consecutive fusable nodes into runs; anything else is a run of one (`lazy.py:29-35`). Step three,
     mark which nodes are needed outside their run: the caller's tensor, plus any input read by a node in a different run
-    (`tensor.py:167-169`). Step four, execute: a run of two or more goes through `_realize_fused`, which turns the run
+    (`lazy.py:37-42`). Step four, execute: a run of two or more goes through `realize_fused`, which turns the run
     into a structural key, fetches the compiled function from an LRU cache, calls it with the external inputs, and
-    stores only the needed outputs (`tensor.py:101-124`). A run of one calls `forward` on its own.
+    stores only the needed outputs (`lazy.py:63-89`). A run of one calls `forward` on its own (`realize_one`).
 
 ??? question "What happens to an intermediate a fused run computed but didn't return?"
-    It keeps its `_lazy` record. If you read it later, realize recomputes it, bit for bit. `tests/lazy.py:107-110`
+    It keeps its `_lazy` record. If you read it later, realize recomputes it, bit for bit. `tests/lazy.py:108-111`
     checks that. The trade is deliberate: returning every intermediate would write them all to memory, which is
     the traffic fusion exists to remove.
 
@@ -307,14 +309,14 @@ Numbers:
 
 ??? question "Why can't training fuse?"
     A node autograd records keeps its forward's arrays for the backward: Mul saves x and y, Exp saves its output. A
-    compiled trace returns only its outputs, so it can't hand those saved arrays back. `_fusable` requires
-    `node._ctx is None` (`tensor.py:88`). `tests/lazy.py:113-131` shows the boundary: inside a training step, a sub-chain
+    compiled trace returns only its outputs, so it can't hand those saved arrays back. `fusable` requires
+    `node._ctx is None` (`lazy.py:19`). `tests/lazy.py:114-132` shows the boundary: inside a training step, a sub-chain
     that needs no gradient does fuse, and the loss and gradients stay bitwise equal.
 
 ??? question "Realize now frees intermediates. What held them before, and why did it matter on CUDA but not Metal?"
     realize's own bookkeeping: the `order` list referenced every node of the graph until it returned, so every buffer
-    stayed alive. Now it deletes `order`, `seen`, and `run_of` before executing, sets `runs[i] = None` as each run
-    executes, and `_store` drops each node's `_lazy` (`tensor.py:170-172`, `tensor.py:97`). A buffer dies when its last
+    stayed alive. Now `toposort`'s `seen` goes when it returns, realize deletes `order` and `run_of` before executing, sets
+    `runs[i] = None` as each run executes, and `store` drops each node's `_lazy` (`lazy.py:43-46`, `lazy.py:98`). A buffer dies when its last
     reader has run. I checked the mechanism on CPU with weak references: in a chain of four matmuls, the first
     intermediate is gone by the time the third result is stored.
 
@@ -413,7 +415,7 @@ Code:
 - `stackgrad/layers.py:170-178`: `RMSNorm`; `stackgrad/layers.py:205-214`: `SwiGLU`.
 - `stackgrad/attention.py:9-21`: `rope_tables` and `apply_rope`, half-split layout.
 - `stackgrad/attention.py:77-102`: `Attention.forward`, GQA, qk-norm, cache, padding.
-- `stackgrad/mlops.py:301-352`: the `Attention` primitive, causal mask and composed fallback.
+- `stackgrad/mlops.py:325-380`: the `Attention` primitive, causal mask and composed fallback.
 - `stackgrad/attention.py:24-30`: padding mask with -1e9.
 
 Numbers: story model 22,696,448 parameters, Qwen3-0.6B 596,049,920 (post table, `bench/results/qwen3_parity.json`).
@@ -446,8 +448,8 @@ no RMSNorm at lr 3e-4 1.6994 (`bench/results/ablations.json`).
 ??? question "What does GQA save, and how does the backward handle shared heads?"
     Qwen3-0.6B has 16 query heads and 8 key-value heads, so the KV cache is half what full multi-head attention would
     store. In the composed path, keys and values are repeated across each group of query heads
-    (`mlops.py:306`). In the backward, each KV head sums the gradients of the query heads it served:
-    `dk.reshape(B, Hkv, rep, S, D).sum(axis=2)` (`mlops.py:345-346`).
+    (`mlops.py:330`). In the backward, each KV head sums the gradients of the query heads it served:
+    `dk.reshape(B, Hkv, rep, S, D).sum(axis=2)` (`mlops.py:373-374`).
 
 ??? question "Whiteboard: count the story model's parameters."
     Vocabulary 10,000, width 512, 4 layers, feed-forward 1,344, untied head. Embedding 10,000 x 512 = 5,120,000, head the
@@ -564,7 +566,7 @@ Code:
 - `stackgrad/backend/metal.py:94-95`: `scatter_add` with `.at[].add`, since MLX arrays are immutable.
 - `stackgrad/optim.py:19-21`: the optimizer realizes weights and state each step.
 - `stackgrad/module.py:62-64`: `to()` realizes, because a lazy MLX cast belongs to its thread's stream.
-- `stackgrad/tensor.py:29-41` and `stackgrad/layers.py:33-36`: autocast; `stackgrad/optim.py:104-121`: `LossScaler`.
+- `stackgrad/tensor.py:28-40` and `stackgrad/layers.py:33-36`: autocast; `stackgrad/optim.py:104-121`: `LossScaler`.
 - `stackgrad/sampling.py:29-39`: sampling on device with first-crossing.
 
 Numbers:
@@ -625,7 +627,7 @@ Numbers:
     The profile shows 120.9 ms backward vs 8.3 ms forward (`bench/results/profile_metal.json`). The forward is my fused
     v3 kernel. Metal has no fused backward, so after a fused forward the backward rebuilds P from the saved
     log-sum-exp by recomputing the full score matrix, repeats K and V across the query groups, and runs composed
-    matmuls (`mlops.py:333-346`). That writes and reads the score-sized arrays the forward avoided. On CUDA the Triton
+    matmuls (`mlops.py:361-374`). That writes and reads the score-sized arrays the forward avoided. On CUDA the Triton
     backward keeps it at 2.95 ms vs 0.73 ms (`bench/results/profile_cuda.json`).
 
 - [ ] I can explain launch overhead with the 1,000 vs 10M numbers.
@@ -655,7 +657,7 @@ Code:
   `stackgrad/backend/metal_attention.py:140-156`: launch, `BK = 32 if D <= 64 else 16`.
 - `stackgrad/backend/metal.py:112-118`: v1 when `T == 1`, else v3, `D % 8 == 0` and `D <= 128`.
 - `stackgrad/backend/cuda_attention.py:21-45`: forward; `:48-74`: dK/dV; `:77-97`: dQ; `:122-138`: launch and GQA sum.
-- `stackgrad/mlops.py:330-346`: the composed backward, the reference for both.
+- `stackgrad/mlops.py:358-374`: the composed backward, the reference for both.
 
 Numbers (`bench/results/flash_attention.json`, M4, float32 unless noted):
 
@@ -725,7 +727,7 @@ at the training shape: 0.764 ms forward plus backward against 6.477 ms composed,
     For one row, `p = softmax(s)`, upstream gradient dp. The Jacobian is `dp_i/ds_j = p_i (1[i=j] - p_j)`, so
     `ds_j = sum_i dp_i p_i (1[i=j] - p_j) = p_j (dp_j - sum_i p_i dp_i)`. That's `ds = p * (dp - rowsum(p * dp))`. With
     `dp = dO V^T` and `O = P V`, `rowsum(p * dp) = sum_j p_j (dO . v_j) = dO . (sum_j p_j v_j) = dO . O`. So the row term
-    needs only dO and O, no P (`mlops.py:341-342`).
+    needs only dO and O, no P (`mlops.py:369-370`).
 
 ??? question "Why two backward kernels instead of one?"
     dK and dV for a key block sum over every query block that sees it; dQ for a query block sums over key blocks. One
@@ -884,7 +886,7 @@ tiny KV budget with 3 preemptions, give every request its solo tokens (`bench/re
 ??? question "Why is 2-chat batching slower than two separate passes?"
     Two chats of different lengths need left padding, and padding pushes the step off both fast paths. Capture requires
     `pad is None` (`gpt.py:77`), and the fused attention kernels take no mask, so a padded batch runs composed attention
-    (`mlops.py:317`). One chat runs captured at 15.09 ms per step; two padded chats run eager. At 4 and 8 chats the
+    (`mlops.py:345`). One chat runs captured at 15.09 ms per step; two padded chats run eager. At 4 and 8 chats the
     batching win outgrows that penalty. A paged decode kernel that takes per-row lengths would let padded batches run
     captured.
 
@@ -924,10 +926,10 @@ in as an array. The whole step, 28 blocks plus the final norm, is one trace stor
 Code:
 
 - `stackgrad/attention.py:33-56`: `KVCache`: `reserve` rounds up to a multiple of 256 (line 45), `update` writes.
-- `stackgrad/mlops.py:355-364`: `Write`; `stackgrad/backend/metal.py:107-109`: `slice_update` with pos as an array.
+- `stackgrad/mlops.py:383-392`: `Write`; `stackgrad/backend/metal.py:107-109`: `slice_update` with pos as an array.
 - `stackgrad/gpt.py:74-79`: when capture applies; `stackgrad/gpt.py:94-108`: `_decode` and `_step`.
 - `stackgrad/backend/metal.py:88-91`: `capture`, Tensors in and out of `mx.compile`.
-- `stackgrad/mlops.py:308-309`: the causal mask hides keys past n; `metal_attention.py:4`: kernels read n from a buffer.
+- `stackgrad/mlops.py:332-337`: the causal mask hides keys past n; `metal_attention.py:4`: kernels read n from a buffer.
 - `stackgrad/quant.py:9-65`, `stackgrad/backend/metal_quant.py:6-44`: group-wise quantization and its kernel.
 - `stackgrad/speculative.py:26-68`: speculative decoding; rollback is `c.n -= ...` (`:55-59`).
 
@@ -966,7 +968,7 @@ Numbers:
     261st token grows it to 512, which I checked on CPU.
 
 ??? question "What does mlops.Write do, and why make it a primitive?"
-    It returns `buf` with x written along axis 2 starting at `pos` (`mlops.py:355-364`). On NumPy it writes in place;
+    It returns `buf` with x written along axis 2 starting at `pos` (`mlops.py:383-392`). On NumPy it writes in place;
     on MLX it calls `slice_update` with pos as an int32 array (`metal.py:107-109`), so inside a trace pos is an input
     and the trace stays valid for every position. As a primitive it fits the lazy graph: its `out_shape` is the buffer's
     shape, so later ops record before it runs. It has no backward, which is fine because caches only fill under
@@ -1260,7 +1262,7 @@ the narrowing.
     **Root cause.** The scheduler's own bookkeeping kept every buffer alive for the whole run.
 
     **Fix.** Delete `order`, `seen`, and `run_of` before executing, drop each run from the list as it executes, and let
-    `_store` drop `_lazy` so a buffer dies when its last reader has run (`tensor.py:170-172`, `tensor.py:97`). On CUDA
+    `store` drop `_lazy` so a buffer dies when its last reader has run (`lazy.py:43-46`, `lazy.py:98`). On CUDA
     the pool peak above the weights went from 6.85 GB to 0.19 GB with the same output (session log). On Metal nothing
     changed, 3.71 GB both ways (`bench/results/realize_memory_metal.json`), because MLX's own laziness means the GPU work
     happens in `mx.eval` after realize has returned and dropped its locals. `bench/realize_memory.py` reproduces the
@@ -1433,15 +1435,15 @@ Read each with `git diff HEAD -- <file>` until you can explain every changed lin
 
 - [ ] `stackgrad/attention.py:9-56`: `rope_tables`, `apply_rope(x, cos, sin)`, `KVCache` with `reserve` and `update`.
 - [ ] `stackgrad/attention.py:77-102`: positions from the cache inside the trace, the slice to n outside it.
-- [ ] `stackgrad/mlops.py:301-352`: `Attention` takes n; the causal mask hides unwritten slots.
-- [ ] `stackgrad/mlops.py:355-364`: `Write`.
+- [ ] `stackgrad/mlops.py:325-380`: `Attention` takes n; the causal mask hides unwritten slots.
+- [ ] `stackgrad/mlops.py:383-392`: `Write`.
 - [ ] `stackgrad/gpt.py:74-108`: `hidden`'s capture condition, `_layers`, `_decode`, `_step`.
 - [ ] `stackgrad/backend/metal.py:84-91`: cache cap, `fuse`, `capture`; `:107-118`: `write`, `fused_attention(n)`.
 - [ ] `stackgrad/backend/metal_attention.py:3-33`: the threadgroup-per-row v1, n from a buffer; `:133-156`: v2 removed.
 - [ ] `stackgrad/backend/cuda.py:24, 71-73` and `stackgrad/backend/cpu.py:79-81`: `fuse` as identity, n on CUDA.
-- [ ] `stackgrad/tensor.py:81-124`: `_FUSABLE`, `_fusable`, `_store`, `_realize_fused`, `_fused`.
-- [ ] `stackgrad/tensor.py:149-184`: realize's runs, `needed`, and freeing.
-- [ ] `stackgrad/tensor.py:346`: the `requires_grad` assertion.
+- [ ] `stackgrad/lazy.py:10-98`: `FUSABLE`, `fusable`, `store`, `realize_fused`, `fused`.
+- [ ] `stackgrad/lazy.py:22-50`: realize's runs, `needed`, and freeing.
+- [ ] `stackgrad/tensor.py:284`: the `requires_grad` assertion.
 - [ ] `stackgrad/layers.py:10-14`, `stackgrad/gpt.py:63-64`, `stackgrad/qwen3.py:44-48`: SKIP_INIT.
 - [ ] `stackgrad/serve/runner.py:36-55`: join and split with `KVCache(k, v, n)`.
 - [ ] `stackgrad/speculative.py:55-59`: rollback by moving n.

@@ -4,8 +4,7 @@ import sys
 
 import numpy as np
 
-from stackgrad import TransformerLM, cross_entropy_loss, mlops, no_grad
-from stackgrad import tensor as T
+from stackgrad import F, TransformerLM, cross_entropy_loss, lazy, mlops, no_grad
 from stackgrad.tensor import Tensor, where
 
 RAN = []
@@ -63,6 +62,8 @@ check(mask._buf is None and where(mask, x, 0.0)._buf is None, "comparisons and w
 RAN.clear()
 loss = (where(x > 0, x, 0.0) * x).sum()
 check(RAN == [], "a loss is recorded, not run")
+probs = F.softmax(x * 2.0 + 1.0)
+check(RAN == [] and probs._buf is None, "softmax is recorded, not run: its max needs no gradient, and taking it runs nothing")
 loss.backward()
 check(np.allclose(x.grad, np.where(x.data > 0, 2 * x.data, 0.0)), "backward on a lazy loss runs it and gives d/dx of relu(x) * x")
 
@@ -80,24 +81,24 @@ def graphs(x, y):
 
 
 def evaluate(device, fuse):
-  T._FUSABLE = FUSABLE if fuse else set()
+  lazy.FUSABLE = FUSABLE if fuse else set()
   with no_grad():
     out = {k: v.numpy() for k, v in graphs(Tensor(X, device=device), Tensor(Y, device=device)).items()}
-  T._FUSABLE = FUSABLE
+  lazy.FUSABLE = FUSABLE
   return out
 
 
-FUSABLE, X, Y = T._FUSABLE, rng.standard_normal((256, 256)).astype(np.float32), rng.standard_normal(256).astype(np.float32)  # 2^16: fusion's floor
+FUSABLE, X, Y = lazy.FUSABLE, rng.standard_normal((256, 256)).astype(np.float32), rng.standard_normal(256).astype(np.float32)  # 2^16: fusion's floor
 for device in ["cpu"] + (["metal"] if importlib.util.find_spec("mlx") else []):
-  before = T._fused.cache_info()
+  before = lazy.fused.cache_info()
   fused, plain = evaluate(device, True), evaluate(device, False)
-  misses = T._fused.cache_info().misses - before.misses
+  misses = lazy.fused.cache_info().misses - before.misses
   same = {k: np.array_equal(fused[k], plain[k]) if device == "cpu" else np.allclose(fused[k], plain[k], rtol=1e-5, atol=1e-6) for k in fused}
   check(all(same.values()) and misses == len(fused), f"{device}: fused equals unfused ({'bitwise' if device == 'cpu' else 'allclose'}), "
         f"{misses} runs compiled: {same}")
-  before = T._fused.cache_info()
+  before = lazy.fused.cache_info()
   again = evaluate(device, True)
-  after = T._fused.cache_info()
+  after = lazy.fused.cache_info()
   check(after.misses == before.misses and after.hits - before.hits == len(fused) and all(np.array_equal(again[k], fused[k]) for k in fused),
         f"{device}: the same graphs built again compile nothing ({after.misses - before.misses} misses, {after.hits - before.hits} hits)")
 
@@ -111,16 +112,16 @@ with no_grad():
 
 
 def train_step(fuse):
-  T._FUSABLE = FUSABLE if fuse else set()
+  lazy.FUSABLE = FUSABLE if fuse else set()
   np.random.seed(0)
   model = TransformerLM(97, 16, 32, 2, 4, 64)
   scale = Tensor(np.random.default_rng(1).standard_normal(1 << 16).astype(np.float32))
-  before = T._fused.cache_info()
+  before = lazy.fused.cache_info()
   # (scale > 0) * 0.5 + 1.0 needs no grad, so it fuses inside a graph that trains
   loss = cross_entropy_loss(model(tokens) * ((scale > 0) * 0.5 + 1.0).mean(), tokens)
   loss.backward()
-  calls = sum(T._fused.cache_info()[:2]) - sum(before[:2])
-  T._FUSABLE = FUSABLE
+  calls = sum(lazy.fused.cache_info()[:2]) - sum(before[:2])
+  lazy.FUSABLE = FUSABLE
   return [loss.numpy()] + [p.grad for p in model.parameters()], calls
 
 

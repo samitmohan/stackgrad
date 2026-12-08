@@ -3,6 +3,9 @@ import math
 import numpy as np
 
 
+# A primitive op, PyTorch's torch.autograd.Function with self in place of ctx. forward() takes raw arrays (NumPy, MLX or
+# CuPy, through self.xp) and keeps on self what backward() will need; backward(grad) takes the gradient of the output and
+# returns one gradient per input. out_shape and out_dtype say what forward will return, before it runs (tensors are lazy).
 class Function:
   differentiable = True
 
@@ -21,7 +24,7 @@ class Function:
     return np.broadcast_shapes(*shapes)
 
   def out_dtype(self, *dtypes, **kwargs):
-    """Promote the input dtypes as the backend does, by adding 0-d probes."""
+    # the dtype the backend gives when it mixes these, found by adding a zero of each (float16 + float32 -> float32)
     out = dtypes[0]
     for d in dtypes[1:]:
       if d != out:
@@ -29,11 +32,13 @@ class Function:
     return out
 
 
+# the shape after a sum or max over `axis` (all axes if None): reduced dims become 1 with keepdims, else they're dropped
 def _reduced(shape, axis, keepdims):
-  axes = range(len(shape)) if axis is None else [a % len(shape) for a in (axis if isinstance(axis, (tuple, list)) else (axis,))]
+  axes = range(len(shape)) if axis is None else [a % len(shape) for a in np.atleast_1d(axis)]
   return tuple(1 if i in axes else d for i, d in enumerate(shape) if keepdims or i not in axes)
 
 
+# sums a gradient back down to `shape`: over the leading dims broadcasting added, then over each dim that was 1
 def unbroadcast(grad, shape):
   while grad.ndim > len(shape):
     grad = grad.sum(axis=0)
@@ -48,6 +53,7 @@ class Recip(Function):
     self.out = 1.0 / x
     return self.out
 
+  # d(1/x)/dx = -1/x^2, and out is 1/x
   def backward(self, grad):
     return (-grad * self.out * self.out,)
 
@@ -57,6 +63,7 @@ class Exp(Function):
     self.out = self.xp.exp(x)
     return self.out
 
+  # d(e^x)/dx = e^x, the output itself
   def backward(self, grad):
     return (grad * self.out,)
 
@@ -66,6 +73,7 @@ class Log(Function):
     self.x = x
     return self.xp.log(x)
 
+  # d(ln x)/dx = 1/x
   def backward(self, grad):
     return (grad / self.x,)
 
@@ -76,6 +84,7 @@ class Sigmoid(Function):
     self.out = self.xp.sigmoid(x)
     return self.out
 
+  # ds/dx = s * (1 - s)
   def backward(self, grad):
     return (grad * self.out * (1.0 - self.out),)
 
@@ -85,6 +94,7 @@ class Pow(Function):
     self.x, self.c = x, c
     return x ** c
 
+  # d(x^c)/dx = c * x^(c-1)
   def backward(self, grad):
     return (grad * self.c * self.x ** (self.c - 1),)
 
@@ -107,6 +117,7 @@ class Add(Function):
   def forward(self, x, y):
     return x + y
 
+  # x + y changes one for one with each input
   def backward(self, grad):
     return grad, grad
 
@@ -116,6 +127,7 @@ class Mul(Function):
     self.x, self.y = x, y
     return x * y
 
+  # product rule: x gets grad * y, y gets grad * x, skipped for an input that needs no gradient
   def backward(self, grad):
     return (grad * self.y if self.needs_grad[0] else None,
             grad * self.x if self.needs_grad[1] else None)
@@ -126,6 +138,7 @@ class Where(Function):
     self.cond = cond
     return self.xp.where(cond, x, y)
 
+  # each element's gradient goes to the input that element came from
   def backward(self, grad):
     zero = self.xp.zeros_like(grad)
     return self.xp.where(self.cond, grad, zero), self.xp.where(self.cond, zero, grad)
@@ -152,6 +165,7 @@ class Sum(Function):
   def out_shape(self, x, axis, keepdims):
     return _reduced(x, axis, keepdims)
 
+  # every input element went into the sum once, so each gets the gradient of the sum it landed in
   def backward(self, grad):
     if self.axis is not None and not self.keepdims:
       grad = self.xp.expand_dims(grad, self.axis)
@@ -181,6 +195,7 @@ class Reshape(Function):
     self.shape = x.shape
     return x.reshape(shape)
 
+  # the same numbers, back in the input's shape
   def backward(self, grad):
     return (grad.reshape(self.shape),)
 
@@ -197,6 +212,7 @@ class Permute(Function):
     self.order = order
     return x.transpose(order)
 
+  # move each axis back where it came from
   def backward(self, grad):
     inverse = [self.order.index(i) for i in range(len(self.order))]
     return (grad.transpose(inverse),)
@@ -211,6 +227,7 @@ class Expand(Function):
     self.shape = x.shape
     return self.xp.broadcast_to(x, shape)
 
+  # a broadcast element was read many times, so its gradient is the sum of theirs
   def backward(self, grad):
     return (unbroadcast(grad, self.shape),)
 
@@ -228,16 +245,18 @@ class Index(Function):
     return (self.xp.scatter_add(self.shape, self.key, grad),)
 
   def out_shape(self, x, key):
-    """Index a zero-stride stand-in of shape x; index arrays become zeros, bool masks stay (their count matters)."""
-    def stand_in(k):
+    # index a fake array of shape x, whose elements all share one byte, and read the result's shape. The key moves to NumPy:
+    # an index array only needs its shape, so zeros stand in; a bool mask keeps its values, since its count of True sets the size
+    def numpy_key(k):
       if not hasattr(k, "dtype"):
         return k
       if "bool" in str(k.dtype):
         return self.xp.to_numpy(k)
       return np.zeros(tuple(k.shape), dtype=np.intp)
-    key = tuple(map(stand_in, key)) if isinstance(key, tuple) else stand_in(key)
+    key = tuple(map(numpy_key, key)) if isinstance(key, tuple) else numpy_key(key)
+    fake = np.lib.stride_tricks.as_strided(np.zeros(1, np.uint8), shape=x, strides=(0,) * len(x))
     # shortcut: a gather allocates one byte per result element here, compute the shape if it shows in a profile
-    return np.lib.stride_tricks.as_strided(np.zeros(1, np.uint8), x, (0,) * len(x))[key].shape
+    return fake[key].shape
 
 
 class Cat(Function):
@@ -250,6 +269,7 @@ class Cat(Function):
       end += x.shape[axis]
     return self.xp.concatenate(xs, axis=axis)
 
+  # each input gets its own slice of the gradient
   def backward(self, grad):
     index = [slice(None)] * grad.ndim
     grads = []
@@ -268,6 +288,7 @@ class Im2col(Function):
     self.args = (x.shape, kh, kw, stride, padding)
     return self.xp.im2col(x, kh, kw, stride, padding)
 
+  # col2im adds each patch's gradient back onto the pixels it came from
   def backward(self, grad):
     return (self.xp.col2im(grad, *self.args),)
 
@@ -284,18 +305,21 @@ class Matmul(Function):
     self.x, self.y = x, y
     return x @ y
 
+  # for out = x @ y: dx = grad @ y^T and dy = x^T @ grad, summed over any batch dims an input was broadcast across
   def backward(self, grad):
     return (unbroadcast(grad @ self.y.swapaxes(-1, -2), self.x.shape) if self.needs_grad[0] else None,
             unbroadcast(self.x.swapaxes(-1, -2) @ grad, self.y.shape) if self.needs_grad[1] else None)
 
+  # NumPy's matmul shape rule: batch dims broadcast, (n, k) @ (k, m) -> (n, m); a 1-d x is one row and a 1-d y one column,
+  # and that added dim leaves the result
   def out_shape(self, x, y):
-    """NumPy's matmul shape rule, 1-d operands included."""
-    x1, y1 = len(x) == 1, len(y) == 1
-    x, y = (1,) + x if x1 else x, y + (1,) if y1 else y
-    assert x[-1] == y[-2], f"cannot multiply {x} by {y}"
-    out = np.broadcast_shapes(x[:-2], y[:-2]) + (x[-2], y[-1])
-    out = out[:-2] + out[-1:] if x1 else out
-    return out[:-1] if y1 else out
+    xs = (1,) + x if len(x) == 1 else x
+    ys = y + (1,) if len(y) == 1 else y
+    assert xs[-1] == ys[-2], f"cannot multiply {x} by {y}"
+    out = np.broadcast_shapes(xs[:-2], ys[:-2]) + (xs[-2], ys[-1])
+    if len(x) == 1:
+      out = out[:-2] + out[-1:]
+    return out[:-1] if len(y) == 1 else out
 
 
 class Attention(Function):
@@ -305,8 +329,12 @@ class Attention(Function):
     T, S = q.shape[2], k.shape[2]
     k = xp.repeat(k, q.shape[1] // k.shape[1], axis=1)
     s = q @ k.swapaxes(-1, -2) * q.shape[-1] ** -0.5
-    if self.causal:  # query i sits at position n - T + i (kv cache): later keys, and a cache's unwritten slots, are hidden
-      s = s + xp.where(xp.asarray(np.arange(S) - np.arange(T)[:, None]) > self.n - T, -xp.inf, 0.0).astype(q.dtype)
+    if self.causal:
+      # query i is token n - T + i (a kv cache holds the tokens before it), and it must not see a later key or an unwritten
+      # cache slot: key j is hidden when j - i > n - T. n can be an array inside a compiled trace, so the compare runs in xp
+      key_minus_query = xp.asarray(np.arange(S) - np.arange(T)[:, None])  # (T, S)
+      hidden = key_minus_query > self.n - T
+      s = s + xp.where(hidden, -xp.inf, 0.0).astype(q.dtype)
     if self.key_bias is not None:
       s = s + xp.asarray(self.key_bias, dtype=q.dtype)[:, None, None, :]
     return s

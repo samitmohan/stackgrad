@@ -1,5 +1,7 @@
 import math
 
+from .tensor import no_grad
+
 
 def relu(x):
   """Rectified linear unit, `max(0, x)`."""
@@ -25,14 +27,17 @@ def gelu(x):
 
 def softmax(x, axis=-1):
   """Softmax over `axis`, max-subtracted so `exp` cannot overflow."""
-  # softmax is shift-invariant, so the subtracted max needs no gradient
-  e = (x - x.max(axis=axis, keepdims=True).detach()).exp()
+  with no_grad():  # softmax is shift-invariant, so the subtracted max needs no gradient
+    m = x.max(axis=axis, keepdims=True)
+  e = (x - m).exp()
   return e / e.sum(axis=axis, keepdims=True)
 
 
 def log_softmax(x, axis=-1):
   """Log of softmax over `axis`. More stable than `softmax(x).log()`."""
-  shifted = x - x.max(axis=axis, keepdims=True).detach()
+  with no_grad():  # as in softmax, the subtracted max needs no gradient
+    m = x.max(axis=axis, keepdims=True)
+  shifted = x - m
   return shifted - shifted.exp().sum(axis=axis, keepdims=True).log()
 
 

@@ -6,8 +6,7 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-import stackgrad.tensor as T
-from stackgrad import no_grad
+from stackgrad import lazy, no_grad
 from stackgrad.attention import KVCache
 from stackgrad.backend import metal
 from stackgrad.qwen3 import load_qwen3
@@ -15,7 +14,7 @@ from stackgrad.qwen3 import load_qwen3
 # Qwen3-0.6B in bfloat16 on the Apple GPU: decode with capture on and off (one chat, the path capture covers), and prefill and
 # padded batched decode with fusion on and off (the paths capture skips). Modes alternate so drift hits both; medians of 3.
 REPS, STEPS = 3, 32
-CAPTURE, FUSABLE = metal.capture, set(T._FUSABLE)
+CAPTURE, FUSABLE = metal.capture, set(lazy.FUSABLE)
 model = load_qwen3("data/Qwen3-0.6B").to("metal", "bfloat16")
 rng = np.random.default_rng(0)
 one, prompt, rows = rng.integers(0, 151000, (1, 64)), rng.integers(0, 151000, (1, 512)), rng.integers(0, 151000, (8, 64))
@@ -48,8 +47,8 @@ def prefill():
 
 def toggle(capture=True, fusion=True):
   metal.capture = CAPTURE if capture else None
-  T._FUSABLE.clear()
-  T._FUSABLE.update(FUSABLE if fusion else set())
+  lazy.FUSABLE.clear()
+  lazy.FUSABLE.update(FUSABLE if fusion else set())
 
 
 def gap(a, b):

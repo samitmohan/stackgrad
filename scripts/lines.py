@@ -5,8 +5,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PKG = ROOT / "stackgrad"
 GROUPS = {
-    "engine": [PKG / f for f in ["__init__.py", "__main__.py", "tensor.py", "mlops.py", "module.py", "layers.py", "functional.py", "loss.py",
-                                 "optim.py", "conv.py", "data.py", "grad_check.py", "checkpoint.py", "profile.py"]],
+    "engine": [PKG / f for f in ["__init__.py", "__main__.py", "tensor.py", "lazy.py", "mlops.py", "module.py", "layers.py", "functional.py",
+                                 "loss.py", "optim.py", "conv.py", "data.py", "grad_check.py", "checkpoint.py", "profile.py"]],
     "backends and kernels": sorted((PKG / "backend").glob("*.py")),
     "models": [PKG / f for f in ["attention.py", "gpt.py", "qwen3.py", "tokenizer.py", "state.py", "lora.py", "quant.py",
                                  "sampling.py", "speculative.py"]],

@@ -4,7 +4,8 @@
 
 ```
 stackgrad/
-  tensor.py       Tensor: records ops lazily, realize() runs them, backward() walks them in reverse
+  tensor.py       Tensor: records ops lazily, backward() walks them in reverse
+  lazy.py         realize(): runs a recorded graph, chains of elementwise ops as one compiled call
   mlops.py        the 20 primitives, each with forward, backward, out_shape and out_dtype
   backend/        cpu.py (NumPy), metal.py (MLX), cuda.py (CuPy), and the Metal and Triton kernels
   module.py layers.py conv.py attention.py functional.py loss.py optim.py data.py
