@@ -119,7 +119,7 @@ where to read further.
 
 ### 1. Autograd (post §2)
 
-Every gradient in stackgrad lives in `stackgrad/mlops.py`, in 22 operations with a `forward` and a `backward`.
+Every gradient in stackgrad lives in `stackgrad/mlops.py`, in 20 operations with a `forward` and a `backward`.
 Everything else composes them.
 
 - Read `stackgrad/micrograd.py` first: the same algorithm on single numbers, in one short file.

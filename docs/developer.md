@@ -7,7 +7,7 @@ stackgrad/
   tensor.py       Tensor: records ops lazily, backward() walks them in reverse
   lazy.py         realize(): runs a recorded graph, chains of elementwise ops as one compiled call
   micrograd.py    backpropagation on single numbers, the place to start reading
-  mlops.py        the 22 primitives, each with forward, backward, out_shape and out_dtype
+  mlops.py        the 22 primitives, each with forward, out_shape and out_dtype, and backward for the 20 that have a gradient
   backend/        cpu.py (NumPy), metal.py (MLX), cuda.py (CuPy), and the Metal and Triton kernels
   module.py layers.py conv.py rnn.py moe.py attention.py functional.py loss.py optim.py data.py
   gpt.py qwen3.py tokenizer.py state.py lora.py quant.py sampling.py speculative.py

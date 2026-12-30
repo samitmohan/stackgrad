@@ -34,8 +34,8 @@ runs every recorded op the result depends on, once each.
 
 ### every gradient lives in one file
 
-`stackgrad/mlops.py` defines 22 primitives (Add, Mul, Matmul, Sum, Reshape, Where, and the rest), each with a forward
-and a backward. Every other op composes them: `relu` is a `Less` and a `Where`, so it never defines a gradient.
+`stackgrad/mlops.py` defines 22 primitives (Add, Mul, Matmul, Sum, Reshape, Where, and the rest), each with a forward,
+and a backward for the 20 that have a gradient. Every other op composes them: `relu` is a `Less` and a `Where`, so it never defines a gradient.
 
 ### devices are strings
 

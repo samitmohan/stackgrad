@@ -28,7 +28,7 @@ Tick a section's checklist when you can do every item without notes.
 
 ??? question "The 30-second version"
     stackgrad is a deep learning framework I wrote from scratch in Python. It has reverse-mode
-    autograd over 22 primitive operations, lazy evaluation, and three backends: NumPy, MLX on the Apple GPU, and CuPy on an
+    autograd over 20 gradient operations, lazy evaluation, and three backends: NumPy, MLX on the Apple GPU, and CuPy on an
     NVIDIA GPU, with my own Metal and Triton attention kernels. On top of it I load Qwen3-0.6B from its published
     weights and match Hugging Face's logits to 5.1e-5, serve it with a KV cache and continuous batching, and fine-tune it
     with LoRA, GRPO, and rejection-sampling fine-tuning. My favorite systems result: recording the decode step as one
