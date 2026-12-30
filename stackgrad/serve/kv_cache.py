@@ -1,5 +1,12 @@
+import math
+
+
 class BlockManager:
-  """Paged KV-cache bookkeeping: which fixed-size blocks of cache memory each sequence owns."""
+  """Paged KV-cache bookkeeping: which fixed-size blocks of cache memory each sequence owns.
+
+  Reserving the longest possible reply for every request would leave most of the memory empty. Handing it out in small blocks, as
+  an operating system does with pages, wastes at most one unfinished block per request.
+  """
   def __init__(self, num_blocks, block_size=16):
     self.block_size = block_size
     self.num_blocks = num_blocks
@@ -10,7 +17,7 @@ class BlockManager:
   def blocks_needed(self, seq_id, n_new):
     """How many more blocks `seq_id` needs to store `n_new` more tokens."""
     have = len(self.tables.get(seq_id, ()))
-    need = -(-(self.lengths.get(seq_id, 0) + n_new) // self.block_size)  # ceil
+    need = math.ceil((self.lengths.get(seq_id, 0) + n_new) / self.block_size)
     return max(0, need - have)
 
   def can_append(self, seq_id, n_new):

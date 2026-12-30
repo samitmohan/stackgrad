@@ -2,8 +2,8 @@
  "groups": [
   {
    "name": "engine",
-   "files": 14,
-   "lines": 1252
+   "files": 15,
+   "lines": 1271
   },
   {
    "name": "backends and kernels",
@@ -38,14 +38,14 @@
   {
    "name": "tests",
    "files": 17,
-   "lines": 1634
+   "lines": 1635
   },
   {
    "name": "benchmarks and scripts",
-   "files": 25,
-   "lines": 1667
+   "files": 26,
+   "lines": 1730
   }
  ],
- "package": 2977,
- "repository": 7278
+ "package": 2996,
+ "repository": 7361
 }

@@ -5,26 +5,53 @@ from .layers import Linear
 from .module import Module
 from .tensor import Tensor
 
+# Storing a weight in 4 or 8 bits means naming a few evenly spaced values and keeping, for each weight, which one is nearest.
+
+
+def quantize_symmetric(w, bits=8, axis=None):
+  """Codes and scales with w ~ codes * scale. Zero stays exactly zero. axis=0 gives each row of w its own scale."""
+  biggest_code = 2 ** (bits - 1) - 1  # 127 for int8
+  # one scale for the whole matrix is set by its single largest weight, so rows of small weights round to nothing
+  reduce_over = None if axis is None else tuple(d for d in range(w.ndim) if d != axis)
+  scale = np.maximum(np.abs(w).max(axis=reduce_over, keepdims=True), 1e-12) / biggest_code
+  return np.round(w / scale).astype(np.int8), scale
+
+
+def quantize_asymmetric(x, bits=8):
+  """Codes, scale and zero point with x ~ (codes - zero) * scale. Uses every code when x is all on one side, as after a ReLU."""
+  low, high = min(x.min(), 0.0), max(x.max(), 0.0)  # the range must include 0, so that padding stays exact
+  scale = max(high - low, 1e-12) / (2 ** bits - 1)
+  zero = int(np.round(-low / scale))
+  codes = np.clip(np.round(x / scale) + zero, 0, 2 ** bits - 1).astype(np.uint8)
+  return codes, scale, zero
+
 
 def quantize(w, bits=4, group=64):
   """w (out, in) -> packed uint32 (out, in * bits / 32), scales, biases (out, in / group), in MLX's layout."""
   n_out, n_in = w.shape
-  assert 32 % bits == 0 and n_in % group == 0 and group % (32 // bits) == 0, (w.shape, bits, group)
-  g = w.astype(np.float32).reshape(n_out, n_in // group, group)
-  lo, hi = g.min(axis=-1, keepdims=True), g.max(axis=-1, keepdims=True)
-  scale = np.where(hi > lo, (hi - lo) / (2**bits - 1), 1.0)  # a constant group: any scale works, bias carries it
-  q = np.clip(np.round((g - lo) / scale), 0, 2**bits - 1).astype(np.uint32).reshape(n_out, -1, 32 // bits)
-  shifts = np.arange(32 // bits, dtype=np.uint32) * bits
-  packed = np.bitwise_or.reduce(q << shifts, axis=-1)
-  return packed, scale[..., 0], lo[..., 0]
+  per_word = 32 // bits  # how many codes share one uint32
+  assert 32 % bits == 0 and n_in % group == 0 and group % per_word == 0, (w.shape, bits, group)
+
+  # every run of `group` weights gets its own range, so one large weight only costs its 63 neighbors precision
+  groups = w.astype(np.float32).reshape(n_out, n_in // group, group)
+  low, high = groups.min(axis=-1, keepdims=True), groups.max(axis=-1, keepdims=True)
+  scale = np.where(high > low, (high - low) / (2**bits - 1), 1.0)  # a constant group: any scale works, bias carries it
+  codes = np.clip(np.round((groups - low) / scale), 0, 2**bits - 1).astype(np.uint32)
+
+  # pack: slide each code to its own bits of the word, then merge them
+  words = codes.reshape(n_out, -1, per_word)
+  shifts = np.arange(per_word, dtype=np.uint32) * bits
+  packed = np.bitwise_or.reduce(words << shifts, axis=-1)
+  return packed, scale[..., 0], low[..., 0]
 
 
 def dequantize(packed, scales, biases, bits, group, xp):
   """The inverse of quantize, in the backend `xp` and in the scales' dtype."""
+  n_out = packed.shape[0]
   shifts = xp.asarray(np.arange(32 // bits, dtype=np.uint32) * bits)
-  q = (packed[..., None] >> shifts) & (2**bits - 1)
-  q = q.reshape(packed.shape[0], -1, group).astype(scales.dtype)
-  return (q * scales[..., None] + biases[..., None]).reshape(packed.shape[0], -1)
+  codes = (packed[..., None] >> shifts) & (2**bits - 1)  # slide each code down and mask off its neighbors
+  codes = codes.reshape(n_out, -1, group).astype(scales.dtype)
+  return (codes * scales[..., None] + biases[..., None]).reshape(n_out, -1)
 
 
 class QuantLinear(Module):

@@ -29,8 +29,14 @@ stackgrad is an end-to-end deep learning stack:
 - layers, optimizers, a BPE tokenizer, and a transformer trained from nothing
 - Qwen3-0.6B loaded, served behind an OpenAI-style endpoint, and fine-tuned with LoRA and GRPO
 - retrieval and a tool-using agent on that server
+- the rest of what an ML interview covers, each in one short file: [vision](https://github.com/samitmohan/stackgrad/tree/master/stackgrad/vision)
+  (ResNet, ViT, U-Net, NMS, mAP, ByteTrack), [classic ML](https://github.com/samitmohan/stackgrad/tree/master/stackgrad/ml) (trees, boosting,
+  clustering, metrics, A/B tests, drift), [search](https://github.com/samitmohan/stackgrad/tree/master/stackgrad/text) (BM25, ranking scores),
+  DPO, mixture of experts, and simulated multi-GPU training
 
-The `stackgrad/` package is under 3,000 lines, and CI keeps it there.
+It is written to be read. Each file starts from the simplest idea, says why where a first-time reader would stop, and runs on a
+laptop CPU. New to all of it? Start with [micrograd.py](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/micrograd.py),
+backpropagation on single numbers, then follow the [week-by-week reading map](https://samitmohan.github.io/stackgrad/weeks/).
 
 PyTorch, tiktoken, and transformers appear only in the tests, as the references each piece is checked against.
 
@@ -86,13 +92,32 @@ for i in range(10):
 See [train_gpt.py](https://github.com/samitmohan/stackgrad/blob/master/train_gpt.py) for the full version: a 22.7M-parameter transformer that trains on TinyStories to a
 validation loss of 1.399 in 71 minutes on one RTX 3090.
 
+### Computer vision
+
+```python
+import numpy as np
+from stackgrad import Tensor
+from stackgrad.vision import ViT
+from stackgrad.vision.boxes import iou, nms
+
+boxes = np.array([[0, 0, 10, 10], [1, 1, 11, 11], [50, 50, 60, 60]], float)
+print(iou(boxes, boxes).round(2)[0])          # [1.   0.68 0.  ]
+print(nms(boxes, np.array([0.8, 0.9, 0.7])))  # [1 2]: the first two overlap, so only the better one stays
+
+model = ViT(image_size=28, patch_size=7, in_channels=1, n_classes=10)
+print(model(Tensor(np.zeros((2, 1, 28, 28)))).shape)  # (2, 10)
+```
+
+[examples/detector.py](https://github.com/samitmohan/stackgrad/blob/master/examples/detector.py) trains a small YOLO-style detector on a CPU and
+measures what NMS is worth: mAP 0.995 with it, 0.740 without, and 0.942 from a head trained not to need it.
+
 ## Accelerators
 
 - [x] [CPU](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/backend/cpu.py), NumPy
 - [x] [METAL](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/backend/metal.py), MLX, with attention and quantized-matmul kernels in Metal
 - [x] [CUDA](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/backend/cuda.py), CuPy, with FlashAttention-2 in Triton
 
-A new backend is one module that exports the 27 names [cpu.py](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/backend/cpu.py) exports.
+A new backend is one module that exports the 28 names [cpu.py](https://github.com/samitmohan/stackgrad/blob/master/stackgrad/backend/cpu.py) exports.
 
 ## Installation
 
@@ -150,6 +175,8 @@ print(y.grad.tolist())  # dz/dy
 ```sh
 uv run python test_grads.py   # every gradient against finite differences
 uv run python tests/parity.py # every op and layer against PyTorch
+uv run python tests/vision.py # boxes, detection, tracking, and vision models
+uv run python tests/ml.py     # classic ML, metrics, and statistics
 ```
 
 The [CI workflow](.github/workflows/ci.yml) runs the rest.

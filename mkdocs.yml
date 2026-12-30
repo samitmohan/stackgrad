@@ -10,6 +10,7 @@ nav:
   - Showcase: showcase.md
   - Study plan:
     - guide.md
+    - Reading by week: weeks.md
     - Interview prep: interview.md
   - API Reference:
     - Tensor:
@@ -19,6 +20,7 @@ nav:
       - Elementwise: tensor/elementwise.md
       - Reduce and Autograd: tensor/ops.md
     - nn (Neural Networks): nn.md
+    - Vision, ML, text: library.md
     - Runtime: runtime.md
   - Developer: developer.md
 

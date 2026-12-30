@@ -94,29 +94,34 @@ def scatter_add(shape, key, values):
   return out
 
 
-def im2col(x, kh, kw, stride, padding, xp=np):
+def im2col(x, kh, kw, stride, padding, dilation=1, xp=np):
   """(N, C, H, W) -> (N*OH*OW, C*kh*kw), one row per output pixel; no in-place writes, so MLX runs it."""
   N, C = x.shape[:2]
   if padding > 0:
     x = xp.pad(x, ((0, 0), (0, 0), (padding, padding), (padding, padding)))
-  OH = (x.shape[2] - kh) // stride + 1
-  OW = (x.shape[3] - kw) // stride + 1
+  OH = (x.shape[2] - dilation * (kh - 1) - 1) // stride + 1
+  OW = (x.shape[3] - dilation * (kw - 1) - 1) // stride + 1
   # channels last so the reshape copies nothing: 2.95 GB peak vs 5.37 GB for NCHW (256ch 3x3, 512x512, M4)
   x = x.transpose(0, 2, 3, 1)
-  patches = [x[:, y:y + stride * OH:stride, xx:xx + stride * OW:stride, :] for y in range(kh) for xx in range(kw)]
-  return xp.stack(patches, axis=-1).reshape(N * OH * OW, C * kh * kw)  # (N, OH, OW, C, kh*kw) -> rows
+  taps = []  # tap (i, j) of the kernel reads one pixel from every window: the image shifted by (i, j), every stride-th pixel
+  for i in range(kh):
+    for j in range(kw):
+      top, left = i * dilation, j * dilation
+      taps.append(x[:, top:top + stride * OH:stride, left:left + stride * OW:stride, :])
+  return xp.stack(taps, axis=-1).reshape(N * OH * OW, C * kh * kw)  # (N, OH, OW, C, kh*kw) -> rows
 
 
-def col2im(cols, shape, kh, kw, stride, padding):
-  """Inverse of im2col: add every patch row back onto the pixels it came from."""
+def col2im(cols, shape, kh, kw, stride, padding, dilation=1):
+  """im2col in reverse: add every patch row back onto the pixels it came from. Overlapping patches sum."""
   N, C, H, W = shape
   H_pad, W_pad = H + 2 * padding, W + 2 * padding
-  OH = (H_pad - kh) // stride + 1
-  OW = (W_pad - kw) // stride + 1
+  OH = (H_pad - dilation * (kh - 1) - 1) // stride + 1
+  OW = (W_pad - dilation * (kw - 1) - 1) // stride + 1
 
   cols = cols.reshape(N, OH, OW, C, kh, kw).transpose(0, 3, 4, 5, 1, 2)
   img = np.zeros((N, C, H_pad, W_pad), dtype=cols.dtype)
-  for y in range(kh):
-    for xx in range(kw):
-      img[:, :, y:y + stride * OH:stride, xx:xx + stride * OW:stride] += cols[:, :, y, xx]
+  for i in range(kh):
+    for j in range(kw):
+      top, left = i * dilation, j * dilation
+      img[:, :, top:top + stride * OH:stride, left:left + stride * OW:stride] += cols[:, :, i, j]
   return img[:, :, padding:H_pad - padding, padding:W_pad - padding]

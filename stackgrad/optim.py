@@ -1,9 +1,13 @@
 import math
 
+import numpy as np
+
 from . import backend
 
 
 class Optimizer:
+  per_weight = ()  # names of the lists that hold one array per weight
+
   def __init__(self, params, lr=1e-3, weight_decay=0.0):
     self.params = list(params)
     self.lr = lr
@@ -16,6 +20,22 @@ class Optimizer:
   def step(self):
     raise NotImplementedError
 
+  def state_dict(self):
+    """What a resumed run needs: Adam that restarts with empty averages takes a few wild steps."""
+    xp = backend.get(self.params[0].device)
+    state = {"t": np.array(getattr(self, "t", 0))}
+    for name in self.per_weight:
+      state.update({f"{name}.{i}": xp.to_numpy(value) for i, value in enumerate(getattr(self, name)) if not isinstance(value, float)})
+    return state
+
+  def load_state_dict(self, state):
+    self.t = int(state["t"])
+    for name in self.per_weight:
+      values = getattr(self, name)
+      for i, p in enumerate(self.params):
+        if f"{name}.{i}" in state:  # a weight that never got a gradient has none
+          values[i] = backend.get(p.device).asarray(state[f"{name}.{i}"])
+
   def _realize(self, *state):
     # lazy backends (MLX) realize here, so the next step's graph starts from arrays
     backend.get(self.params[0].device).realize(*[p.data for p in self.params], *state)
@@ -23,6 +43,8 @@ class Optimizer:
 
 class SGD(Optimizer):
   """Stochastic gradient descent with optional momentum and weight decay."""
+  per_weight = ("velocities",)
+
   def __init__(self, params, lr=1e-3, momentum=0.0, weight_decay=0.0):
     super().__init__(params, lr, weight_decay)
     self.momentum = momentum
@@ -42,6 +64,8 @@ class SGD(Optimizer):
 
 class Adam(Optimizer):
   """Adam optimizer with bias-corrected first and second moment estimates."""
+  per_weight = ("m", "v")
+
   def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0):
     super().__init__(params, lr, weight_decay)
     self.beta1, self.beta2 = betas
@@ -87,6 +111,15 @@ def cosine_lr(step, max_lr, min_lr, warmup_steps, total_steps):
     return min_lr
   progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)  # warmup == total: the last step is the peak
   return min_lr + 0.5 * (1 + math.cos(math.pi * progress)) * (max_lr - min_lr)
+
+
+def cosine_restarts_lr(step, max_lr, min_lr, first_cycle, cycle_mult=2):
+  """Cosine decay that jumps back to max_lr and starts over, each cycle cycle_mult times longer (SGDR)."""
+  cycle = first_cycle
+  while step >= cycle:
+    step -= cycle
+    cycle *= cycle_mult
+  return min_lr + 0.5 * (1 + math.cos(math.pi * step / cycle)) * (max_lr - min_lr)
 
 
 def clip_grad_norm(params, max_norm):

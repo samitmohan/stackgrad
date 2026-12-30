@@ -27,8 +27,8 @@ Tick a section's checklist when you can do every item without notes.
 ## The pitch
 
 ??? question "The 30-second version"
-    stackgrad is a deep learning framework I wrote from scratch in under 3,000 lines of Python. It has reverse-mode
-    autograd over 19 gradient operations, lazy evaluation, and three backends: NumPy, MLX on the Apple GPU, and CuPy on an
+    stackgrad is a deep learning framework I wrote from scratch in Python. It has reverse-mode
+    autograd over 22 primitive operations, lazy evaluation, and three backends: NumPy, MLX on the Apple GPU, and CuPy on an
     NVIDIA GPU, with my own Metal and Triton attention kernels. On top of it I load Qwen3-0.6B from its published
     weights and match Hugging Face's logits to 5.1e-5, serve it with a KV cache and continuous batching, and fine-tune it
     with LoRA, GRPO, and rejection-sampling fine-tuning. My favorite systems result: recording the decode step as one
@@ -136,12 +136,12 @@ kernel).
 
 Code:
 
-- `stackgrad/tensor.py:56-72`: `_apply` records an op and decides `requires_grad`.
-- `stackgrad/tensor.py:75-79`: `_broadcast` expands only inputs that need a gradient.
-- `stackgrad/tensor.py:82-93`: `toposort`, iterative, shared by `backward` and `realize`.
-- `stackgrad/tensor.py:281-304`: `backward`, the reverse walk.
+- `stackgrad/tensor.py:56-75`: `_apply` records an op and decides `requires_grad`.
+- `stackgrad/tensor.py:78-85`: `_broadcast` expands only inputs that need a gradient.
+- `stackgrad/tensor.py:88-99`: `toposort`, iterative, shared by `backward` and `realize`.
+- `stackgrad/tensor.py:292-315`: `backward`, the reverse walk.
 - `stackgrad/mlops.py:42-48`: `unbroadcast`, the sum that undoes broadcasting.
-- `stackgrad/mlops.py:125-133`: `Mul`; `stackgrad/mlops.py:303-322`: `Matmul`.
+- `stackgrad/mlops.py:125-133`: `Mul`; `stackgrad/mlops.py:317-336`: `Matmul`.
 - `stackgrad/functional.py:28-41`: softmax and log-softmax, the max taken under `no_grad`.
 - `stackgrad/tensor.py:8-25`: `no_grad`, thread-local.
 
@@ -152,8 +152,8 @@ Numbers:
 
 ??? question "Walk me through what happens when you call loss.backward()."
     First it checks the loss is a scalar and that something in the graph requires a gradient
-    (`stackgrad/tensor.py:283-284`). Then it does an iterative depth-first search from the loss over parents that need
-    gradients, appending each node after its inputs, which gives a topological order (`toposort`, `tensor.py:82-93`). It's
+    (`stackgrad/tensor.py:294-295`). Then it does an iterative depth-first search from the loss over parents that need
+    gradients, appending each node after its inputs, which gives a topological order (`toposort`, `tensor.py:88-99`). It's
     iterative so a deep graph can't hit Python's recursion limit. It seeds the loss's gradient with ones and walks the
     order in reverse. Each node hands its gradient to its Function's `backward`, gets one gradient per parent, and adds
     it to that parent's `.grad`. Intermediate grads are freed once passed on, unless you ask to keep them.
@@ -165,17 +165,17 @@ Numbers:
     For `Z = X @ W` with X (m, k), W (k, n), Z (m, n): each `Z[i,j] = sum_k X[i,k] W[k,j]`, so
     `dL/dX[i,k] = sum_j G[i,j] W[k,j]`, which is `G @ W.T`, shape (m, n)(n, k) = (m, k). And
     `dL/dW = X.T @ G`, (k, m)(m, n) = (k, n). Check: the gradient always has its input's shape. Batched inputs then get
-    `unbroadcast` back to their own shape (`mlops.py:309-311`). One forward matmul costs two backward matmuls, which is
+    `unbroadcast` back to their own shape (`mlops.py:323-325`). One forward matmul costs two backward matmuls, which is
     why a backward pass costs about twice a forward.
 
 ??? question "Why does backward add gradients with `parent.grad + grad` and never `+=`?"
     `Add.backward` returns the same gradient array to both parents (`mlops.py:121-122`). An in-place `+=` on one parent's
-    grad would mutate the array the other parent also holds. The comment at `tensor.py:303` says so. A tensor used in
+    grad would mutate the array the other parent also holds. The comment at `tensor.py:314` says so. A tensor used in
     two places needs the sum of both incoming gradients, which the out-of-place add gives.
 
 ??? question "How do you handle broadcasting in the backward pass?"
     Two pieces. Before a binary op, `_broadcast` expands only the inputs that require a gradient to the output shape
-    (`tensor.py:75-79`). Constants broadcast for free inside NumPy. Expand's backward is `unbroadcast`: sum away the
+    (`tensor.py:78-85`). Constants broadcast for free inside NumPy. Expand's backward is `unbroadcast`: sum away the
     leading dims that were added, then sum with keepdims over every axis that was size 1 (`mlops.py:42-48`). Intuition:
     if one bias value fed 32 rows, it collects the 32 rows' gradients.
 
@@ -205,7 +205,7 @@ Numbers:
 
 ??? question "What does the new requires_grad assertion in backward catch?"
     `backward()` on a tensor whose graph has nothing that requires a gradient now raises a clear error
-    (`tensor.py:284`). Before, it walked an empty graph and filled nothing, so you'd find out later when `.grad` was
+    (`tensor.py:295`). Before, it walked an empty graph and filled nothing, so you'd find out later when `.grad` was
     None. I checked it: `(Tensor([1.0, 2.0]) * 2).sum().backward()` raises "nothing this tensor depends on has
     requires_grad=True". One side effect to know: activation checkpointing around a block with no trainable weights and
     an input without grad now raises too, since `checkpoint` marks its output as requiring grad
@@ -244,7 +244,7 @@ inside the run, dtypes), so a decode step that rebuilds the same graph reuses on
 
 Code:
 
-- `stackgrad/tensor.py:56-72`: `_apply` builds `_lazy = (op, kwargs, inputs)` with the output shape and dtype.
+- `stackgrad/tensor.py:56-75`: `_apply` builds `_lazy = (op, kwargs, inputs)` with the output shape and dtype.
 - `stackgrad/mlops.py:23-32`: default `out_shape` (broadcast) and `out_dtype` (promotion probe).
 - `stackgrad/lazy.py:22-50`: `realize`: `toposort`, runs, `needed`, freeing, execution.
 - `stackgrad/lazy.py:10-98`: `FUSABLE`, `fusable`, `realize_one`, `realize_fused`, `fused` (lru_cache), `store`.
@@ -263,8 +263,8 @@ Numbers:
 
 ??? question "What does lazy mean in stackgrad, and what triggers execution?"
     `_apply` builds the op's context, computes the output shape and dtype from the inputs' shapes and dtypes, and returns
-    a tensor with `_buf = None` and `_lazy` set (`tensor.py:56-72`). Nothing runs. Reading `.data`, `.numpy()`,
-    `.item()`, printing, `.backward()`, or `.realize()` runs the graph (`tensor.py:107-112`). An op nobody reads never
+    a tensor with `_buf = None` and `_lazy` set (`tensor.py:56-75`). Nothing runs. Reading `.data`, `.numpy()`,
+    `.item()`, printing, `.backward()`, or `.realize()` runs the graph (`tensor.py:113-118`). An op nobody reads never
     runs.
 
 ??? question "Why does every primitive declare out_shape and out_dtype?"
@@ -273,7 +273,7 @@ Numbers:
     (`lazy.py:92-98`). Index is the interesting one: it indexes a zero-stride stand-in array of the input's shape,
     so NumPy's own indexing rules compute the result shape without touching data (`mlops.py:247-259`). A related rule:
     composite ops must read `.shape` and `.dtype`, never `.data`, or they run the graph early. `mean` computes its scale
-    from shapes for that reason (`tensor.py:195-199`).
+    from shapes for that reason (`tensor.py:201-205`).
 
 ??? question "Walk me through realize's fusion."
     Step one, a post-order DFS gives every unrealized node after its inputs (`toposort`, called at `lazy.py:27`). Step two, walk that
@@ -411,26 +411,26 @@ input and output embeddings.
 
 Code:
 
-- `stackgrad/gpt.py:20-39`: `Block`, pre-norm, plus the post-norm and no-norm ablations.
-- `stackgrad/layers.py:170-178`: `RMSNorm`; `stackgrad/layers.py:205-214`: `SwiGLU`.
-- `stackgrad/attention.py:9-21`: `rope_tables` and `apply_rope`, half-split layout.
-- `stackgrad/attention.py:77-102`: `Attention.forward`, GQA, qk-norm, cache, padding.
-- `stackgrad/mlops.py:325-380`: the `Attention` primitive, causal mask and composed fallback.
-- `stackgrad/attention.py:24-30`: padding mask with -1e9.
+- `stackgrad/gpt.py:24-43`: `Block`, pre-norm, plus the post-norm and no-norm ablations.
+- `stackgrad/layers.py:185-194`: `RMSNorm`; `stackgrad/layers.py:221-230`: `SwiGLU`.
+- `stackgrad/attention.py:11-25`: `rope_tables` and `apply_rope`, half-split layout.
+- `stackgrad/attention.py:105-126`: `Attention.forward`, GQA, qk-norm, cache, padding.
+- `stackgrad/mlops.py:339-416`: the `Attention` primitive, causal mask and composed fallback.
+- `stackgrad/attention.py:28-38`: padding mask with -1e9.
 
 Numbers: story model 22,696,448 parameters, Qwen3-0.6B 596,049,920 (post table, `bench/results/qwen3_parity.json`).
 Ablations at 10,000 steps, baseline 1.5242: post-norm 1.5373, SiLU 1.5538, NoPE 1.6089, no RMSNorm diverged at step 627,
 no RMSNorm at lr 3e-4 1.6994 (`bench/results/ablations.json`).
 
 ??? question "Walk one token through a block."
-    `x = x + attn(rmsnorm(x))`, then `x = x + ffn(rmsnorm(x))` (`gpt.py:38-39`). Inside attention: project to q, k, v,
+    `x = x + attn(rmsnorm(x))`, then `x = x + ffn(rmsnorm(x))` (`gpt.py:42-43`). Inside attention: project to q, k, v,
     reshape into heads, apply qk-norm for Qwen3, rotate q and k by their positions with RoPE, write k and v into the
-    cache if there is one, then causal attention and the output projection (`attention.py:87-102`). The feed-forward is
+    cache if there is one, then causal attention and the output projection (`attention.py:105-126`). The feed-forward is
     `w2(silu(w1 x) * w3 x)`. Nothing ever overwrites the residual stream; each sublayer adds to it.
 
 ??? question "RMSNorm vs LayerNorm?"
     LayerNorm subtracts the mean, divides by the standard deviation, then scales and shifts. RMSNorm skips the mean and
-    the bias: `x * (mean(x^2) + eps)^-0.5 * g` (`layers.py:178`). That drops one reduction and one parameter vector, and
+    the bias: `x * (mean(x^2) + eps)^-0.5 * g` (`layers.py:192-194`). That drops one reduction and one parameter vector, and
     Llama and Qwen use it. Its job in a pre-norm block is to hand each sublayer inputs of a standard size, whatever the
     residual stream's scale has grown to.
 
@@ -438,18 +438,18 @@ no RMSNorm at lr 3e-4 1.6994 (`bench/results/ablations.json`).
     Split q and k into pairs and treat each pair as a 2-D vector. Position p rotates each pair by angle `p * theta_i`.
     A rotation matrix satisfies `R(a)^T R(b) = R(b - a)`, so the dot product of a query at position m and a key at
     position n is `q^T R(m)^T R(n) k = q^T R(n - m) k`. Only `n - m` survives. Each pair rotates at its own speed,
-    `theta^(-i/half)`, so fast pairs separate neighbors and slow pairs track long distances (`attention.py:9-14`).
+    `theta^(-i/half)`, so fast pairs separate neighbors and slow pairs track long distances (`attention.py:11-18`).
 
 ??? question "Why the half-split layout, and what breaks if you get it wrong?"
-    Llama and Qwen pair dimension i with i + D/2, not with i + 1 (`attention.py:17-21`). The weights were trained with
+    Llama and Qwen pair dimension i with i + D/2, not with i + 1 (`attention.py:21-25`). The weights were trained with
     that pairing, so the interleaved layout would rotate the wrong numbers together. Nothing crashes. The logits come out
     wrong, which is what the Hugging Face parity test catches.
 
 ??? question "What does GQA save, and how does the backward handle shared heads?"
     Qwen3-0.6B has 16 query heads and 8 key-value heads, so the KV cache is half what full multi-head attention would
     store. In the composed path, keys and values are repeated across each group of query heads
-    (`mlops.py:330`). In the backward, each KV head sums the gradients of the query heads it served:
-    `dk.reshape(B, Hkv, rep, S, D).sum(axis=2)` (`mlops.py:373-374`).
+    (`mlops.py:345`). In the backward, each KV head sums the gradients of the query heads it served:
+    `dk.reshape(B, Hkv, rep, S, D).sum(axis=2)` (`mlops.py:383-410`).
 
 ??? question "Whiteboard: count the story model's parameters."
     Vocabulary 10,000, width 512, 4 layers, feed-forward 1,344, untied head. Embedding 10,000 x 512 = 5,120,000, head the
@@ -459,7 +459,7 @@ no RMSNorm at lr 3e-4 1.6994 (`bench/results/ablations.json`).
 
 ??? question "Why mask padding with -1e9 instead of -inf?"
     A left-padding query sees only padding keys. If every score in its row is -inf, softmax computes 0/0 = NaN, and
-    later `0 * NaN = NaN` leaks into real rows (`attention.py:28`). -1e9 gives a uniform softmax over the padding instead,
+    later `0 * NaN = NaN` leaks into real rows (`attention.py:36`). -1e9 gives a uniform softmax over the padding instead,
     finite and ignored. The causal mask can use -inf because every query sees at least its own key.
 
 ??? question "Why scale scores by 1/sqrt(d)?"
@@ -491,10 +491,10 @@ cosine decay from 1e-3 to 1e-4, and gradient clipping at norm 1.0.
 Code:
 
 - `train_gpt.py:91-102`: the loop; `train_gpt.py:24-29`: `get_batch`.
-- `stackgrad/optim.py:43-79`: Adam and AdamW with decoupled decay.
-- `stackgrad/optim.py:82-89`: `cosine_lr`; `stackgrad/optim.py:92-101`: `clip_grad_norm`.
+- `stackgrad/optim.py:65-90`: Adam and AdamW with decoupled decay.
+- `stackgrad/optim.py:106-113`: `cosine_lr`; `stackgrad/optim.py:125-134`: `clip_grad_norm`.
 - `train_gpt.py:82-83, 107-110`: the 6N FLOP count and MFU.
-- `stackgrad/loss.py:20-28`: cross-entropy through log-softmax.
+- `stackgrad/loss.py:36-49`: cross-entropy through log-softmax.
 
 Numbers:
 
@@ -512,7 +512,7 @@ Numbers:
 ??? question "AdamW vs Adam with L2 regularization?"
     L2 adds `wd * w` to the gradient, and Adam then divides that by `sqrt(v)`, so weights with large gradient variance
     get less decay. AdamW shrinks the weight itself, `w *= 1 - lr * wd`, outside the adaptive step
-    (`optim.py:75-79`). Decay then means the same thing for every weight.
+    (`optim.py:99-103`). Decay then means the same thing for every weight.
 
 ??? question "Why warm up the learning rate?"
     Early on, Adam's moment estimates rest on a handful of steps and the weights are random, so the gradient direction is
@@ -521,7 +521,7 @@ Numbers:
 
 ??? question "How does clip_grad_norm work, and what does it cost?"
     It computes the global norm over all parameters' gradients and, if it exceeds the max, scales every gradient by
-    `max / norm` (`optim.py:92-101`). It's one device sum and one host sync for the whole model, not one per parameter.
+    `max / norm` (`optim.py:125-134`). It's one device sum and one host sync for the whole model, not one per parameter.
 
 ??? question "Whiteboard: compute the MFU of the TinyStories run."
     Training FLOPs per token are about 6N: 2N forward, 4N backward. N counts matmul weights only, since the embedding is a
@@ -564,10 +564,10 @@ Code:
 - `stackgrad/backend/__init__.py:7-11`: `backend.get(device)` imports the module.
 - `stackgrad/backend/metal.py:82-91`: `realize = mx.eval`, cache cap, `fuse`, `capture`.
 - `stackgrad/backend/metal.py:94-95`: `scatter_add` with `.at[].add`, since MLX arrays are immutable.
-- `stackgrad/optim.py:19-21`: the optimizer realizes weights and state each step.
+- `stackgrad/optim.py:39-41`: the optimizer realizes weights and state each step.
 - `stackgrad/module.py:62-64`: `to()` realizes, because a lazy MLX cast belongs to its thread's stream.
-- `stackgrad/tensor.py:28-40` and `stackgrad/layers.py:33-36`: autocast; `stackgrad/optim.py:104-121`: `LossScaler`.
-- `stackgrad/sampling.py:29-39`: sampling on device with first-crossing.
+- `stackgrad/tensor.py:28-40` and `stackgrad/layers.py:38-41`: autocast; `stackgrad/optim.py:137-154`: `LossScaler`.
+- `stackgrad/sampling.py:39-49`: sampling on device with first-crossing.
 
 Numbers:
 
@@ -593,7 +593,7 @@ Numbers:
 ??? question "What's different about MLX?"
     Two things. Arrays are immutable, so scatter-add uses `.at[key].add` and the KV cache write uses `slice_update`
     (`metal.py:94-95`, `metal.py:107-109`). And MLX is lazy too: ops build a graph that runs on `mx.eval`. So the
-    optimizer calls `realize` on the weights every step, or the graph would grow across steps (`optim.py:19-21`).
+    optimizer calls `realize` on the weights every step, or the graph would grow across steps (`optim.py:39-41`).
     Activation checkpointing saved nothing on Metal until it forced evaluation at each block boundary, because the lazy
     graph kept every activation alive anyway (`checkpoint.py:12-13`).
 
@@ -604,9 +604,9 @@ Numbers:
 
 ??? question "What does autocast do, and why does float16 need loss scaling?"
     Inside `autocast`, every Linear casts its input and weight to the low-precision type, multiplies, and casts back to
-    float32 (`layers.py:33-36`). Everything else stays float32. float16 has a narrow exponent range, so small gradients
+    float32 (`layers.py:38-41`). Everything else stays float32. float16 has a narrow exponent range, so small gradients
     underflow to zero. `LossScaler` multiplies the loss by 2^15, divides the gradients back, halves the scale and skips
-    the step on overflow, and doubles it after 1,000 clean steps (`optim.py:104-121`). bfloat16 has float32's exponent
+    the step on overflow, and doubles it after 1,000 clean steps (`optim.py:137-154`). bfloat16 has float32's exponent
     range and needs none. CuPy has no bfloat16, so the CUDA path uses float16.
 
 ??? question "Why does stackgrad reach 82% of plain MLX and not 100%?"
@@ -621,13 +621,13 @@ Numbers:
     more than the 84.3 ms model step itself (`bench/results/rollout_cuda.json`). On device you compute a CDF with a
     parallel cumsum. In float32 a parallel cumsum isn't guaranteed monotonic, so "count entries below u" picks wrong
     tokens: 714 of 20,480 draws disagreed with exact sampling. Taking the first index where the CDF crosses u disagreed
-    in 2 (`bench/results/sampling_cuda.json`, `sampling.py:38-39`).
+    in 2 (`bench/results/sampling_cuda.json`, `sampling.py:48-49`).
 
 ??? question "Attention backward takes 14.5x its forward on Metal. Why so lopsided?"
     The profile shows 120.9 ms backward vs 8.3 ms forward (`bench/results/profile_metal.json`). The forward is my fused
     v3 kernel. Metal has no fused backward, so after a fused forward the backward rebuilds P from the saved
     log-sum-exp by recomputing the full score matrix, repeats K and V across the query groups, and runs composed
-    matmuls (`mlops.py:361-374`). That writes and reads the score-sized arrays the forward avoided. On CUDA the Triton
+    matmuls (`mlops.py:383-410`). That writes and reads the score-sized arrays the forward avoided. On CUDA the Triton
     backward keeps it at 2.95 ms vs 0.73 ms (`bench/results/profile_cuda.json`).
 
 - [ ] I can explain launch overhead with the 1,000 vs 10M numbers.
@@ -657,7 +657,7 @@ Code:
   `stackgrad/backend/metal_attention.py:140-156`: launch, `BK = 32 if D <= 64 else 16`.
 - `stackgrad/backend/metal.py:112-118`: v1 when `T == 1`, else v3, `D % 8 == 0` and `D <= 128`.
 - `stackgrad/backend/cuda_attention.py:21-45`: forward; `:48-74`: dK/dV; `:77-97`: dQ; `:122-138`: launch and GQA sum.
-- `stackgrad/mlops.py:358-374`: the composed backward, the reference for both.
+- `stackgrad/mlops.py:383-410`: the composed backward, the reference for both.
 
 Numbers (`bench/results/flash_attention.json`, M4, float32 unless noted):
 
@@ -695,7 +695,7 @@ at the training shape: 0.764 ms forward plus backward against 6.477 ms composed,
     units again. At the end it divides by l and writes the log-sum-exp for the backward (`metal_attention.py:36-131`).
 
 ??? question "Why did you delete v2?"
-    v3 beat it at every shape in the table, and the 3,000-line budget makes every kernel pay rent. v2 also had the worst
+    v3 beat it at every shape in the table, and the project kept a 3,000-line budget then, so every kernel paid rent. v2 also had the worst
     decode number: 33.9 ms on the 2k-cache bfloat16 shape, because a one-row query leaves 31 of its 32 threads idle. The
     agent that built the fixed-capacity cache deleted it to pay for its lines, which I reviewed.
 
@@ -727,7 +727,7 @@ at the training shape: 0.764 ms forward plus backward against 6.477 ms composed,
     For one row, `p = softmax(s)`, upstream gradient dp. The Jacobian is `dp_i/ds_j = p_i (1[i=j] - p_j)`, so
     `ds_j = sum_i dp_i p_i (1[i=j] - p_j) = p_j (dp_j - sum_i p_i dp_i)`. That's `ds = p * (dp - rowsum(p * dp))`. With
     `dp = dO V^T` and `O = P V`, `rowsum(p * dp) = sum_j p_j (dO . v_j) = dO . (sum_j p_j v_j) = dO . O`. So the row term
-    needs only dO and O, no P (`mlops.py:369-370`).
+    needs only dO and O, no P (`mlops.py:383-410`).
 
 ??? question "Why two backward kernels instead of one?"
     dK and dV for a key block sum over every query block that sees it; dQ for a query block sums over key blocks. One
@@ -758,10 +758,10 @@ checkpoint tensor, and since 2026-11-21 skip the random initialization the check
 
 Code:
 
-- `stackgrad/state.py:12-27`: safetensors: 8-byte header length, JSON header, `np.memmap`, bf16 shift.
+- `stackgrad/state.py:14-29`: safetensors: 8-byte header length, JSON header, `np.memmap`, bf16 shift.
 - `stackgrad/qwen3.py:16-22`: config mapping; `stackgrad/qwen3.py:25-38`: names and transposes.
 - `stackgrad/qwen3.py:41-69`: `load_qwen3`, with SKIP_INIT at 44-48 and the asserts at 52, 62, 64, 66, 68.
-- `stackgrad/layers.py:10-14`: `SKIP_INIT` and `normal()`; `stackgrad/gpt.py:63-64`: skip the CS336 init.
+- `stackgrad/layers.py:10-17`: `SKIP_INIT` and `normal()`; `stackgrad/gpt.py:72-73`: skip the CS336 init.
 - `stackgrad/qwen3.py:72-80`: tokenizer with special tokens at their own ids; `:90-108`: chat template.
 
 Numbers (`bench/results/qwen3_parity.json`): 17-token prompt, largest logit 24.29. Largest gap: CPU float32 5.05e-5,
@@ -772,13 +772,13 @@ decoding matches Hugging Face for 24 tokens. The random init was 14.7 s of a 19.
 ??? question "How does your safetensors reader work?"
     The first 8 bytes are a little-endian header length; the header is JSON mapping each tensor name to a dtype, shape,
     and byte range. I `memmap` the rest of the file, so nothing loads until touched, and yield one tensor at a time
-    (`state.py:12-27`). Loading one tensor at a time matters: Qwen3-1.7B's float32 weights beside a full copy would need
+    (`state.py:14-29`). Loading one tensor at a time matters: Qwen3-1.7B's float32 weights beside a full copy would need
     16 GB (`qwen3.py:55`).
 
 ??? question "Whiteboard: why is bfloat16 to float32 lossless?"
     float32 is 1 sign bit, 8 exponent bits, 23 mantissa bits. bfloat16 is the top 16 of those: sign, the same 8 exponent
     bits, 7 mantissa bits. So shifting the 16 bits left by 16 and appending zeros rebuilds an exact float32
-    (`state.py:22-24`). Same range as float32, two to three significant digits, half the memory.
+    (`state.py:24-26`). Same range as float32, two to three significant digits, half the memory.
 
 ??? question "Whiteboard: how many bytes are Qwen3-0.6B's weights in bfloat16?"
     596,049,920 parameters x 2 bytes = 1.19 GB, which matches the 1,192 MB weight read per decode token in
@@ -798,7 +798,7 @@ decoding matches Hugging Face for 24 tokens. The random init was 14.7 s of a 19.
 ??? question "What is SKIP_INIT, and what stops it from shipping garbage weights?"
     Building `TransformerLM` used to draw random weights for 596M parameters, then the loader overwrote every one. With
     `SKIP_INIT.on`, `normal()` returns `np.empty` (uninitialized memory) and `TransformerLM` skips its init loop
-    (`layers.py:13-14`, `gpt.py:63-64`). The guard is the loader's asserts: the model's parameter names must equal the
+    (`layers.py:13-17`, `gpt.py:72-73`). The guard is the loader's asserts: the model's parameter names must equal the
     mapping's names, every checkpoint tensor must map to one, and nothing may stay unplaced (`qwen3.py:52, 62, 66`). A
     parameter the checkpoint lacked would fail the load instead of keeping garbage. The flag is thread-local and reset in
     a `finally`, so a model built on another server thread meanwhile still gets a real init.
@@ -806,7 +806,7 @@ decoding matches Hugging Face for 24 tokens. The random init was 14.7 s of a 19.
 ??? question "What does Qwen3 have that the story model doesn't?"
     Per-head RMSNorm on q and k, head width 128 where `d_model / n_heads` would be 64, 8 KV heads for 16 query heads,
     rope theta 1e6, RMSNorm eps 1e-6, and tied embeddings, where the output head is the embedding table transposed
-    (`qwen3.py:16-22`, `gpt.py:122-124`). The loader also checks that a checkpoint's stored `lm_head` equals the
+    (`qwen3.py:16-22`, `gpt.py:145-147`). The loader also checks that a checkpoint's stored `lm_head` equals the
     embedding (`qwen3.py:67-68`).
 
 ??? question "How do you know the chat template is right?"
@@ -828,10 +828,10 @@ batched decode pass over left-padded caches.
 
 Code:
 
-- `stackgrad/serve/kv_cache.py:1-35`: `BlockManager`: free list, block tables, lengths.
-- `stackgrad/serve/scheduler.py:39-69`: `step`: admit, prefill, preempt, decode, retire.
-- `stackgrad/serve/runner.py:16-29`: prefill one sequence, decode the batch; `:36-55`: join and split padded caches.
-- `stackgrad/serve/engine.py:24-53`: background thread, per-request queues, error fan-out.
+- `stackgrad/serve/kv_cache.py:4-42`: `BlockManager`: free list, block tables, lengths.
+- `stackgrad/serve/scheduler.py:42-79`: `step`: admit, prefill, preempt, decode, retire.
+- `stackgrad/serve/runner.py:18-31`: prefill one sequence, decode the batch; `:36-55`: join and split padded caches.
+- `stackgrad/serve/engine.py:26-62`: background thread, per-request queues, error fan-out.
 - `stackgrad/serve/api.py:189-201`: the server: Qwen3 in bfloat16 on Metal, `BlockManager(512, 16)`.
 - `stackgrad/backend/metal.py:84`: the 1 GB MLX buffer-cache cap.
 
@@ -856,15 +856,15 @@ tiny KV budget with 3 preemptions, give every request its solo tokens (`bench/re
 ??? question "What does paged attention buy, and what did you take from it?"
     Reserving the maximum context per request wastes memory on tokens never written. Paging hands out fixed-size blocks
     as a sequence grows, so memory tracks actual length. I took the bookkeeping: `BlockManager` hands out 16-token
-    blocks from a free list, `blocks_needed` is a ceiling division, and release returns them (`kv_cache.py:10-32`). The
+    blocks from a free list, `blocks_needed` is a ceiling division, and release returns them (`kv_cache.py:17-39`). The
     scheduler uses it for admission and preemption. The caches themselves are contiguous arrays, so I skipped the
     paged attention kernel that reads K and V through block tables. The cost shows in the runner: a change in batch
-    membership copies every live cache to re-pad it (`runner.py:23`).
+    membership copies every live cache to re-pad it (`runner.py:35`).
 
 ??? question "Continuous vs static batching?"
     Static batching runs a batch until its longest reply finishes, so finished slots sit idle. Continuous batching
     re-forms the batch every step: new requests join between steps, finished ones leave right away
-    (`scheduler.py:42-51`, `:71-75`). Decode is cheap to batch, because a step reads every weight once whether it serves
+    (`scheduler.py:53-66`, `:71-75`). Decode is cheap to batch, because a step reads every weight once whether it serves
     one chat or eight.
 
 ??? question "Walk through one scheduler step."
@@ -872,12 +872,12 @@ tiny KV budget with 3 preemptions, give every request its solo tokens (`bench/re
     tokens. A preempted request replays its prompt plus what it already generated. Each admitted request is prefilled
     and gets its first token from the prefill logits. Then for every running request that needs a decode, make room for
     one more token; if the blocks run out, preempt the newest running request until it fits. Run one batched decode,
-    sample, and retire finished requests, releasing their blocks (`scheduler.py:39-69`).
+    sample, and retire finished requests, releasing their blocks (`scheduler.py:42-79`).
 
 ??? question "Why preempt the newest request, and what does preemption cost?"
     The newest has the least work invested, so recomputing it wastes the least, and the oldest requests keep making
     progress, which avoids starvation. The cost is a re-prefill of prompt plus generated tokens when it comes back. It
-    goes to the front of the waiting queue (`scheduler.py:83-88`).
+    goes to the front of the waiting queue (`scheduler.py:94-100`).
 
 ??? question "Why is batching nearly free in decode?"
     A decode step is bound by reading the weights, about 1.2 GB per step for this model. Eight rows read the same weights
@@ -885,8 +885,8 @@ tiny KV budget with 3 preemptions, give every request its solo tokens (`bench/re
 
 ??? question "Why is 2-chat batching slower than two separate passes?"
     Two chats of different lengths need left padding, and padding pushes the step off both fast paths. Capture requires
-    `pad is None` (`gpt.py:77`), and the fused attention kernels take no mask, so a padded batch runs composed attention
-    (`mlops.py:345`). One chat runs captured at 15.09 ms per step; two padded chats run eager. At 4 and 8 chats the
+    `pad is None` (`gpt.py:83-90`), and the fused attention kernels take no mask, so a padded batch runs composed attention
+    (`mlops.py:358-370`). One chat runs captured at 15.09 ms per step; two padded chats run eager. At 4 and 8 chats the
     batching win outgrows that penalty. A paged decode kernel that takes per-row lengths would let padded batches run
     captured.
 
@@ -898,7 +898,7 @@ tiny KV budget with 3 preemptions, give every request its solo tokens (`bench/re
 ??? question "What happens when a step throws?"
     The engine catches it, releases every request's blocks and caches, and puts the exception into every waiting
     caller's queue, including requests submitted during the failed step, then clears the queues
-    (`engine.py:34-46`). Without that, a caller would wait forever on a queue nobody writes to.
+    (`engine.py:49-62`). Without that, a caller would wait forever on a queue nobody writes to.
 
 ??? question "Why cap MLX's buffer cache at 1 GB?"
     MLX keeps freed buffers to reuse them. While the KV cache still grew every step, the freed buffers came in new sizes
@@ -925,13 +925,13 @@ in as an array. The whole step, 28 blocks plus the final norm, is one trace stor
 
 Code:
 
-- `stackgrad/attention.py:33-56`: `KVCache`: `reserve` rounds up to a multiple of 256 (line 45), `update` writes.
-- `stackgrad/mlops.py:383-392`: `Write`; `stackgrad/backend/metal.py:107-109`: `slice_update` with pos as an array.
-- `stackgrad/gpt.py:74-79`: when capture applies; `stackgrad/gpt.py:94-108`: `_decode` and `_step`.
+- `stackgrad/attention.py:41-75`: `KVCache`: `reserve` rounds up to a multiple of 256 (line 59), `update` writes.
+- `stackgrad/mlops.py:419-428`: `Write`; `stackgrad/backend/metal.py:107-109`: `slice_update` with pos as an array.
+- `stackgrad/gpt.py:83-90`: when capture applies; `stackgrad/gpt.py:107-125`: `_decode` and `_decode_step`.
 - `stackgrad/backend/metal.py:88-91`: `capture`, Tensors in and out of `mx.compile`.
-- `stackgrad/mlops.py:332-337`: the causal mask hides keys past n; `metal_attention.py:4`: kernels read n from a buffer.
-- `stackgrad/quant.py:9-65`, `stackgrad/backend/metal_quant.py:6-44`: group-wise quantization and its kernel.
-- `stackgrad/speculative.py:26-68`: speculative decoding; rollback is `c.n -= ...` (`:55-59`).
+- `stackgrad/mlops.py:341-356`: the causal mask hides keys past n; `metal_attention.py:4`: kernels read n from a buffer.
+- `stackgrad/quant.py:29-93`, `stackgrad/backend/metal_quant.py:6-44`: group-wise quantization and its kernel.
+- `stackgrad/speculative.py:11-93`: speculative decoding; rollback is `c.n -= ...` (`:55-59`).
 
 Numbers:
 
@@ -957,18 +957,18 @@ Numbers:
     without Python, as fused kernels. A new input shape triggers a new trace. The old cache grew by one position per
     step, so every step was a new shape and would retrace every token. With fixed-capacity buffers the step's inputs keep
     their shapes until a buffer grows. What changes per step (the position n, the RoPE cos and sin) goes in as array
-    inputs, not Python constants (`gpt.py:100-101`), so the same trace serves every position.
+    inputs, not Python constants (`gpt.py:107-120`), so the same trace serves every position.
 
 ??? question "Whiteboard: why does the cache grow in 256-position chunks?"
     Growing a buffer copies it and changes its shape, which recompiles the trace, measured at about 20 ms
-    (`attention.py:40-41`). Per-token growth would put that on every 12 ms step. Growing by 256 spreads 20 ms over 256
+    (`attention.py:52-53`). Per-token growth would put that on every 12 ms step. Growing by 256 spreads 20 ms over 256
     tokens, 0.08 ms per token (arithmetic). The memory cost is at most 255 unused positions, 255 x 114,688 bytes = 29 MB
     per sequence (arithmetic). Allocating the full 4,096-token context up front would hold 470 MB per sequence whether
     it's used or not. 256 sits between. The rounding is to a multiple of 256: a 99-token prompt gets capacity 256 and a
     261st token grows it to 512, which I checked on CPU.
 
 ??? question "What does mlops.Write do, and why make it a primitive?"
-    It returns `buf` with x written along axis 2 starting at `pos` (`mlops.py:383-392`). On NumPy it writes in place;
+    It returns `buf` with x written along axis 2 starting at `pos` (`mlops.py:419-428`). On NumPy it writes in place;
     on MLX it calls `slice_update` with pos as an int32 array (`metal.py:107-109`), so inside a trace pos is an input
     and the trace stays valid for every position. As a primitive it fits the lazy graph: its `out_shape` is the buffer's
     shape, so later ops record before it runs. It has no backward, which is fine because caches only fill under
@@ -976,16 +976,16 @@ Numbers:
 
 ??? question "When does a decode step run captured, and when doesn't it?"
     `hidden()` captures when the backend has `capture` (Metal), the caches already hold tokens, there's no padding, and
-    gradients are off (`gpt.py:77`). So prefill isn't captured, and neither are padded batches: batched serving of
+    gradients are off (`gpt.py:83-90`). So prefill isn't captured, and neither are padded batches: batched serving of
     different-length chats and GRPO's left-padded rollouts run eager. Multi-token steps on a warm cache are captured,
     each shape with its own trace: on a tiny Metal model I checked that a 5-token step goes through `_decode`. Each
     `generate()` call builds new caches, so it compiles a new trace on its first step, since the trace lives on the
-    first cache (`gpt.py:98-99`).
+    first cache (`gpt.py:107-120`).
 
 ??? question "Why does the trace live on the first KV cache?"
     `mx.compile` bakes the model's weights into the trace as constants, and the trace's input shapes are the cache
     buffers' shapes. Keeping it on `caches[0]` ties its lifetime to the caches it was built for: when a generation's
-    caches go away, so does its trace (`gpt.py:92-93`).
+    caches go away, so does its trace (`gpt.py:103-106`).
 
 ??? question "Explain the decode kernel rewrite and why it mattered."
     After the fixed cache landed, a step was still about 20 ms, and the old thread-per-row decode kernel ran 16 threads
@@ -997,7 +997,7 @@ Numbers:
 ??? question "Whiteboard: group-wise int4 quantization."
     Take 64 weights, find min and max, and lay 16 equally spaced levels between them: `scale = (max - min) / 15`. Store
     each weight as `round((w - min) / scale)`, 4 bits, packed 8 to a uint32, plus a scale and a bias (the min) per group
-    (`quant.py:9-19`). Dequantize as `q * scale + bias`. The kernel avoids dequantizing every weight: per packed word it
+    (`quant.py:29-45`). Dequantize as `q * scale + bias`. The kernel avoids dequantizing every weight: per packed word it
     computes `sum(x * q)` and `sum(x)`, then applies `scale * sum(x q) + bias * sum(x)` once per word
     (`metal_quant.py:18-24`). Bytes: 1,192 MB to 335 MB.
 
@@ -1013,7 +1013,7 @@ Numbers:
 
 ??? question "Why does speculative decoding preserve the target's distribution?"
     The draft proposes x with probability q(x). Accept it with probability `min(1, p(x)/q(x))`; on rejection, sample from
-    `max(0, p - q)` normalized (`speculative.py:48-52`). The probability of emitting x is then
+    `max(0, p - q)` normalized (`speculative.py:50-58`). The probability of emitting x is then
     `q(x) min(1, p/q) + (1 - sum_y min(p, q)) * max(0, p(x) - q(x)) / Z`, which works out to p(x). If all k drafts are
     accepted, the target's (k+1)-th distribution gives a bonus token. With greedy decoding the outputs match the 1.7B
     alone, token for token, in every row of the results file.
@@ -1348,14 +1348,14 @@ the narrowing.
 ??? question "Why only one GPU? Where's distributed training?"
     Both models fit on one 3090, so data parallelism, optimizer sharding, and FSDP were cut on purpose (SPEC). I can
     describe what I'd add: data parallel first, an all-reduce of gradients after backward overlapped with the backward
-    of earlier layers, then ZeRO-style sharding of Adam's state when it stops fitting. I haven't built or measured it,
-    and I say so.
+    of earlier layers, then ZeRO-style sharding of Adam's state when it stops fitting. `stackgrad/parallel.py` acts these out
+    on one CPU, which checks the arithmetic and the bytes sent. I haven't run them on real GPUs, and I say so.
 
-??? question "Why a 3,000-line budget?"
-    Every line is a maintenance cost, and the budget forces deletion before addition. CI fails when the package outgrows
-    it (`scripts/lines.py --max`); it sits at 2,977 (`bench/results/lines.json`). It made real decisions: v2 of the Metal
-    kernel was deleted to pay for the fixed-capacity cache. It also leaves shortcuts, each marked in the code with when
-    to upgrade.
+??? question "Why did you drop the 3,000-line budget?"
+    Every line is a maintenance cost, and the budget forced deletion before addition: v2 of the Metal kernel went to pay for the
+    fixed-capacity cache. It held through 0.3.0, at 2,996 lines. Then the project's job changed. I wanted one place to read
+    every topic of my study plan, so vision, classic ML, and text moved in and the package passed 5,000 lines. The rule now is that a
+    beginner can read any file top to bottom. Each shortcut is still marked in the code with when to upgrade.
 
 ??? question "You have laziness but no codegen. Isn't that half a compiler?"
     Yes, on purpose. Laziness cost 0.7 ms per step on Metal and bought nothing alone (`bench/results/lazy.json`). Fusion
@@ -1389,9 +1389,9 @@ the narrowing.
     before trusting it.
 
 ??? question "What are the sharp edges you know about?"
-    - Each `generate()` call compiles a fresh trace on its first decode step (`gpt.py:98-99`), and so does each new
+    - Each `generate()` call compiles a fresh trace on its first decode step (`gpt.py:107-120`), and so does each new
       batch composition in the runner that runs captured (one chat, or equal lengths), since `_join` builds new caches
-      (`runner.py:48`).
+      (`runner.py:49-65`).
     - Speculative decoding now loses to the target alone (0.97x at best).
     - int8 decodes slower than bfloat16 (21.3 vs 14.4 ms), unexplained.
     - Metal has no fused attention backward, so attention backward costs 14.5x its forward.
@@ -1433,20 +1433,20 @@ to ask; two follow-up questions would surface it anyway.
 
 Read each with `git diff HEAD -- <file>` until you can explain every changed line.
 
-- [ ] `stackgrad/attention.py:9-56`: `rope_tables`, `apply_rope(x, cos, sin)`, `KVCache` with `reserve` and `update`.
-- [ ] `stackgrad/attention.py:77-102`: positions from the cache inside the trace, the slice to n outside it.
-- [ ] `stackgrad/mlops.py:325-380`: `Attention` takes n; the causal mask hides unwritten slots.
-- [ ] `stackgrad/mlops.py:383-392`: `Write`.
-- [ ] `stackgrad/gpt.py:74-108`: `hidden`'s capture condition, `_layers`, `_decode`, `_step`.
+- [ ] `stackgrad/attention.py:11-75`: `rope_tables`, `apply_rope(x, cos, sin)`, `KVCache` with `reserve` and `update`.
+- [ ] `stackgrad/attention.py:105-126`: positions from the cache inside the trace, the slice to n outside it.
+- [ ] `stackgrad/mlops.py:339-416`: `Attention` takes n; the causal mask hides unwritten slots.
+- [ ] `stackgrad/mlops.py:419-428`: `Write`.
+- [ ] `stackgrad/gpt.py:83-125`: `hidden`'s capture condition, `_layers`, `_decode`, `_decode_step`.
 - [ ] `stackgrad/backend/metal.py:84-91`: cache cap, `fuse`, `capture`; `:107-118`: `write`, `fused_attention(n)`.
 - [ ] `stackgrad/backend/metal_attention.py:3-33`: the threadgroup-per-row v1, n from a buffer; `:133-156`: v2 removed.
 - [ ] `stackgrad/backend/cuda.py:24, 71-73` and `stackgrad/backend/cpu.py:79-81`: `fuse` as identity, n on CUDA.
 - [ ] `stackgrad/lazy.py:10-98`: `FUSABLE`, `fusable`, `store`, `realize_fused`, `fused`.
 - [ ] `stackgrad/lazy.py:22-50`: realize's runs, `needed`, and freeing.
-- [ ] `stackgrad/tensor.py:284`: the `requires_grad` assertion.
-- [ ] `stackgrad/layers.py:10-14`, `stackgrad/gpt.py:63-64`, `stackgrad/qwen3.py:44-48`: SKIP_INIT.
-- [ ] `stackgrad/serve/runner.py:36-55`: join and split with `KVCache(k, v, n)`.
-- [ ] `stackgrad/speculative.py:55-59`: rollback by moving n.
+- [ ] `stackgrad/tensor.py:295`: the `requires_grad` assertion.
+- [ ] `stackgrad/layers.py:10-17`, `stackgrad/gpt.py:72-73`, `stackgrad/qwen3.py:44-48`: SKIP_INIT.
+- [ ] `stackgrad/serve/runner.py:49-65`: join and split with `KVCache(k, v, n)`.
+- [ ] `stackgrad/speculative.py:27-30`: rollback by moving n.
 - [ ] `bench/compile.py`, `bench/realize_memory.py`, and the new checks in `tests/lazy.py` and `tests/backends.py`.
 
 ## Numbers cheat sheet
@@ -1493,4 +1493,4 @@ Read each with `git diff HEAD -- <file>` until you can explain every changed lin
 | 3% vs 55% | answer contains the reference, closed-book vs top-3 paragraphs | `bench/results/rag.json` |
 | 132 / 42 | agent solved, step-by-step prompt vs tool requested | `bench/results/gsm8k_agent*.json` |
 | 1,462 | wrong 32-bit words in bqa3's 20 GB read-back test | `CLAUDE.md`, project memory |
-| 2,977 | package lines, budget 3,000 | `bench/results/lines.json` |
+| 2,996 | package lines at 0.3.0, before vision, ML, and text joined | `bench/results/lines.json` |

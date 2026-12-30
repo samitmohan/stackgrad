@@ -10,8 +10,11 @@ from .tensor import Tensor
 SKIP_INIT = threading.local()  # set while building a model whose every weight a checkpoint will overwrite
 
 
-def normal(shape, std):  # float32 N(0, std^2), or uninitialized memory while SKIP_INIT.on is set
-  return np.empty(shape, np.float32) if getattr(SKIP_INIT, "on", False) else (np.random.randn(*shape) * std).astype(np.float32)
+def normal(shape, std):
+  """Random float32 weights with mean 0 and spread `std`."""
+  if getattr(SKIP_INIT, "on", False):
+    return np.empty(shape, np.float32)
+  return (np.random.randn(*shape) * std).astype(np.float32)
 
 
 class Linear(Module):
@@ -19,6 +22,8 @@ class Linear(Module):
   def __init__(self, in_features, out_features, bias=True, init='kaiming'):
     super().__init__()
     assert in_features > 0 and out_features > 0, "features must be positive"
+    # an output sums in_features products, so its variance grows with them; these scales cancel that, and signals keep their size
+    # through many layers. Kaiming's 2 makes up for ReLU zeroing half. Xavier also counts the way back, for tanh and sigmoid
     if init == 'xavier':
       scale = np.sqrt(2.0 / (in_features + out_features))
     else:
@@ -104,9 +109,10 @@ class GroupNorm(Module):
     g = x.reshape(x.shape[0], self.num_groups, -1)
     mean = g.mean(axis=-1, keepdims=True)
     diff = g - mean
-    y = (diff / ((diff ** 2).mean(axis=-1, keepdims=True) + self.eps) ** 0.5).reshape(*x.shape)
-    per_channel = (1, x.shape[1]) + (1,) * (len(x.shape) - 2)
-    return y * self.weight.reshape(*per_channel) + self.bias.reshape(*per_channel)
+    var = (diff ** 2).mean(axis=-1, keepdims=True)
+    x_hat = (diff / (var + self.eps) ** 0.5).reshape(*x.shape)
+    per_channel = (1, x.shape[1]) + (1,) * (x.ndim - 2)  # so weight and bias line up with axis 1
+    return x_hat * self.weight.reshape(*per_channel) + self.bias.reshape(*per_channel)
 
 
 class Embedding(Module):
@@ -130,6 +136,7 @@ class Dropout(Module):
   def forward(self, x):
     if not self._training or self.p == 0.0:
       return x
+    # dividing by the share that survives keeps the expected size the same, so eval needs no correction
     mask = (np.random.rand(*x.shape) > self.p).astype(np.float32) / (1.0 - self.p)
     return x * x._const(mask)
 
@@ -167,6 +174,14 @@ class BatchNorm1d(Module):
     return x_hat * self.gamma + self.beta
 
 
+class BatchNorm2d(BatchNorm1d):
+  """BatchNorm for (N, C, H, W) images: every pixel counts as one more row of the batch, so a channel shares its statistics."""
+  def forward(self, x):
+    N, C, H, W = x.shape
+    rows = x.permute(0, 2, 3, 1).reshape(-1, C)
+    return super().forward(rows).reshape(N, H, W, C).permute(0, 3, 1, 2)
+
+
 class RMSNorm(Module):
   """Divide each vector by its root-mean-square, then scale. LayerNorm without the mean and bias."""
   def __init__(self, num_features, eps=1e-5):
@@ -175,7 +190,8 @@ class RMSNorm(Module):
     self.eps = eps
 
   def forward(self, x):
-    return x * ((x * x).mean(axis=-1, keepdims=True) + self.eps) ** -0.5 * self.weight
+    mean_square = (x * x).mean(axis=-1, keepdims=True)
+    return x * (mean_square + self.eps) ** -0.5 * self.weight
 
 
 class DepthAttention(Module):

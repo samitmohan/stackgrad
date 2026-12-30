@@ -8,7 +8,7 @@ stackgrad supports three backends. A tensor's `device` names one.
 | [metal](https://github.com/samitmohan/stackgrad/tree/master/stackgrad/backend/metal.py) | MLX on the Apple GPU | attention forward and backward, quantized matmul, in Metal through `mx.fast.metal_kernel` | `uv sync --extra metal` |
 | [cuda](https://github.com/samitmohan/stackgrad/tree/master/stackgrad/backend/cuda.py) | CuPy on an NVIDIA GPU | FlashAttention-2 forward and backward in Triton | `uv sync --extra cuda --no-dev` |
 
-A backend is a module that exports 27 names: 25 array functions (`exp`, `log`, `where`, `broadcast_to`,
+A backend is a module that exports 28 names: 26 array functions (`exp`, `log`, `where`, `broadcast_to`,
 `scatter_add`, `im2col`, and the rest) plus `float32` and `inf`. `stackgrad/backend/cpu.py` lists them. `mlops.py` calls
 them through `xp`, so every gradient is written once and runs on any backend. `backend.get(device)` imports a backend
 on first use, since MLX only installs on macOS and CuPy only with CUDA.

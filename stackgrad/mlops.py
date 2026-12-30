@@ -284,18 +284,32 @@ class Cat(Function):
 
 
 class Im2col(Function):
-  def forward(self, x, kh, kw, stride, padding):
-    self.args = (x.shape, kh, kw, stride, padding)
-    return self.xp.im2col(x, kh, kw, stride, padding)
+  def forward(self, x, kh, kw, stride, padding, dilation):
+    self.args = (x.shape, kh, kw, stride, padding, dilation)
+    return self.xp.im2col(x, kh, kw, stride, padding, dilation)
 
   # col2im adds each patch's gradient back onto the pixels it came from
   def backward(self, grad):
     return (self.xp.col2im(grad, *self.args),)
 
-  def out_shape(self, x, kh, kw, stride, padding):
+  def out_shape(self, x, kh, kw, stride, padding, dilation):
     n, c, h, w = x
-    oh, ow = (h + 2 * padding - kh) // stride + 1, (w + 2 * padding - kw) // stride + 1
+    oh = (h + 2 * padding - dilation * (kh - 1) - 1) // stride + 1
+    ow = (w + 2 * padding - dilation * (kw - 1) - 1) // stride + 1
     return (n * oh * ow, c * kh * kw)
+
+
+class Col2im(Function):
+  """Im2col's mirror image: each one's forward is the other's backward, which is why a transposed conv upsamples."""
+  def forward(self, x, shape, kh, kw, stride, padding):
+    self.args = (kh, kw, stride, padding)
+    return self.xp.col2im(x, shape, kh, kw, stride, padding)
+
+  def backward(self, grad):
+    return (self.xp.im2col(grad, *self.args),)
+
+  def out_shape(self, x, shape, kh, kw, stride, padding):
+    return tuple(shape)
 
 
 # a primitive: as broadcast-multiply-sum it would lose BLAS
@@ -323,55 +337,77 @@ class Matmul(Function):
 
 
 class Attention(Function):
-  """Causal GQA attention, a primitive so a backend can fuse it; backward rebuilds p from the saved lse."""
+  """softmax(q @ k^T / sqrt(D)) @ v, where a group of q heads shares each k, v head. One op, so a backend can fuse it."""
   def scores(self, q, k):
+    """How well each query matches each key, (B, H, T, S), with -inf where it must not look."""
     xp = self.xp
-    T, S = q.shape[2], k.shape[2]
+    T, S, D = q.shape[2], k.shape[2], q.shape[3]
     k = xp.repeat(k, q.shape[1] // k.shape[1], axis=1)
-    s = q @ k.swapaxes(-1, -2) * q.shape[-1] ** -0.5
+    # a sum of D products grows like sqrt(D); dividing it out keeps the softmax from putting everything on one key
+    scores = q @ k.swapaxes(-1, -2) * D ** -0.5
     if self.causal:
       # query i is token n - T + i (a kv cache holds the tokens before it), and it must not see a later key or an unwritten
       # cache slot: key j is hidden when j - i > n - T. n can be an array inside a compiled trace, so the compare runs in xp
       key_minus_query = xp.asarray(np.arange(S) - np.arange(T)[:, None])  # (T, S)
       hidden = key_minus_query > self.n - T
-      s = s + xp.where(hidden, -xp.inf, 0.0).astype(q.dtype)
+      scores = scores + xp.where(hidden, -xp.inf, 0.0).astype(q.dtype)
     if self.key_bias is not None:
-      s = s + xp.asarray(self.key_bias, dtype=q.dtype)[:, None, None, :]
-    return s
+      scores = scores + xp.asarray(self.key_bias, dtype=q.dtype)[:, None, None, :]
+    return scores
 
   def forward(self, q, k, v, key_bias=None, causal=True, n=None):
     """key_bias: optional (B, S) array added to each key's score (left-padding mask); n: keys written, all S if None."""
-    self.key_bias, self.causal, self.n = key_bias, causal, k.shape[2] if n is None else n
-    fused = getattr(self.xp, "fused_attention", None) if key_bias is None and causal else None  # the kernels take no mask
-    out = fused(q, k, v, self.n) if fused else None
-    self.p = None
-    if out is None:
-      s = self.scores(q, k)
-      m = s.max(axis=-1, keepdims=True)
-      p = self.xp.exp(s - m)
-      l = p.sum(axis=-1, keepdims=True)
-      self.p = p / l
-      out = self.p @ self.xp.repeat(v, q.shape[1] // k.shape[1], axis=1), (m + self.xp.log(l))[..., 0]
-    self.saved = q, k, v, out[0], out[1].astype(q.dtype)
-    return out[0]
+    self.key_bias, self.causal = key_bias, causal
+    self.n = k.shape[2] if n is None else n
+    self.weights = None
+
+    fused = getattr(self.xp, "fused_attention", None)
+    result = fused(q, k, v, self.n) if fused and causal and key_bias is None else None  # the kernels take no mask
+    if result is None:
+      result = self.plain_forward(q, k, v)
+    out, log_sum_exp = result
+    self.saved = q, k, v, out, log_sum_exp.astype(q.dtype)
+    return out
+
+  def plain_forward(self, q, k, v):
+    xp = self.xp
+    scores = self.scores(q, k)
+    # softmax, with the largest score subtracted so exp can't overflow
+    top = scores.max(axis=-1, keepdims=True)
+    exps = xp.exp(scores - top)
+    total = exps.sum(axis=-1, keepdims=True)
+    self.weights = exps / total
+    out = self.weights @ xp.repeat(v, q.shape[1] // k.shape[1], axis=1)
+    return out, (top + xp.log(total))[..., 0]
 
   def backward(self, grad):
-    q, k, v, out, lse = self.saved
+    q, k, v, out, log_sum_exp = self.saved
     xp = self.xp
-    fused = getattr(xp, "fused_attention_backward", None)
-    if fused is not None and self.p is None:  # p is None only after a fused forward
-      return fused(q, k, v, out, lse, grad)
-    B, Hkv, S, D = k.shape
-    rep = q.shape[1] // Hkv
-    p = self.p if self.p is not None else xp.exp(self.scores(q, k) - lse[..., None])
-    dv = p.swapaxes(-1, -2) @ grad
-    dp = grad @ xp.repeat(v, rep, axis=1).swapaxes(-1, -2)
-    # softmax backward: ds = p * (dp - rowsum(p * dp)), and rowsum(p * dp) = rowsum(grad * out)
-    ds = p * (dp - (grad * out).sum(axis=-1, keepdims=True)) * D ** -0.5
-    dq = ds @ xp.repeat(k, rep, axis=1)
-    dk = ds.swapaxes(-1, -2) @ q
-    # each kv head sums the grads of the `rep` query heads it served
-    return dq, dk.reshape(B, Hkv, rep, S, D).sum(axis=2), dv.reshape(B, Hkv, rep, S, D).sum(axis=2)
+    weights = self.weights
+    if weights is None:  # a kernel ran the forward and kept no weights, since T x S of them is the biggest array here
+      if hasattr(xp, "fused_attention_backward"):
+        return xp.fused_attention_backward(q, k, v, out, log_sum_exp, grad)
+      weights = xp.exp(self.scores(q, k) - log_sum_exp[..., None])  # softmax again, with its bottom half already known
+
+    B, kv_heads, S, D = k.shape
+    group = q.shape[1] // kv_heads
+    k_wide, v_wide = xp.repeat(k, group, axis=1), xp.repeat(v, group, axis=1)
+
+    # out = weights @ v is a matmul, so its two gradients are the usual ones
+    dv = weights.swapaxes(-1, -2) @ grad
+    dweights = grad @ v_wide.swapaxes(-1, -2)
+    # through the softmax: raising one score takes weight from the others, so subtract the row's weighted average, which
+    # is sum(weights * dweights) = sum(grad * out)
+    average = (grad * out).sum(axis=-1, keepdims=True)
+    dscores = weights * (dweights - average) * D ** -0.5
+    # scores = q @ k^T is a matmul too
+    dq = dscores @ k_wide
+    dk = dscores.swapaxes(-1, -2) @ q
+
+    # a k, v head served `group` query heads, so it sums the gradients they send back
+    def sum_group(d):
+      return d.reshape(B, kv_heads, group, S, D).sum(axis=2)
+    return dq, sum_group(dk), sum_group(dv)
 
   def out_shape(self, q, k, v, **kwargs):
     return q[:-1] + v[-1:]

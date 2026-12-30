@@ -1,5 +1,8 @@
 # Study plan
 
+This page is for rebuilding stackgrad. To read it alongside a 20-week interview plan instead, use
+[Reading by week](weeks.md).
+
 stackgrad was built in the order you would learn it: a gradient, then a model, then hardware, then a real model,
 serving, fine-tuning, and applications. This page turns that order into a plan for rebuilding it yourself. The blog
 post explains why each piece exists and what it measured. The code shows how. This page says in what order to take
@@ -116,9 +119,10 @@ where to read further.
 
 ### 1. Autograd (post §2)
 
-Every gradient in stackgrad lives in `stackgrad/mlops.py`, in nineteen operations with a `forward` and a `backward`.
+Every gradient in stackgrad lives in `stackgrad/mlops.py`, in 22 operations with a `forward` and a `backward`.
 Everything else composes them.
 
+- Read `stackgrad/micrograd.py` first: the same algorithm on single numbers, in one short file.
 - Read `stackgrad/tensor.py` (the `Tensor`, `_apply`, and `backward`'s walk over the graph), then `stackgrad/mlops.py`.
 - Rebuild `Add`, `Mul`, `Sum`, `Expand`, `Reshape`, `Matmul`, and `backward()`'s topological walk. Then broadcasting:
   the gradient of a broadcast input sums over the broadcast axes.
@@ -287,10 +291,11 @@ An interviewer will ask some version of these. Answer each in a few sentences, w
 
 Learn these elsewhere; they are where the field's hard engineering lives.
 
-- **Training on many GPUs.** Data parallelism, sharded optimizer state (ZeRO, FSDP), tensor and pipeline parallelism.
-  CS336 assignment 2's distributed part and the sharding chapters of How to Scale Your Model cover it.
+- **Training on many real GPUs.** `stackgrad/parallel.py` acts out all-reduce, data and tensor parallelism, and ZeRO on one CPU.
+  The hard part is what it can't show: slow links, stragglers, and failures. CS336 assignment 2's distributed part and the
+  sharding chapters of How to Scale Your Model cover it.
 - **Data.** Filtering, deduplication, and mixing a pretraining corpus: CS336 assignment 4.
-- **Mixture-of-experts models**, and the routing and load balancing they need.
+- **Mixture-of-experts at scale.** `stackgrad/moe.py` has the router and the balancing loss, but nobody has trained a large model with it.
 - **Inference at scale.** A decode-attention kernel that reads the KV cache through block tables, so a server can batch
   conversations of different lengths; read vLLM's source.
 - **Evaluation at scale.** Many benchmarks, many seeds, and confidence intervals on every number.

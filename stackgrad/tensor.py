@@ -62,10 +62,13 @@ def _apply(fn, *parents, **kwargs):
   dtype = op.out_dtype(*[p.dtype for p in parents], **kwargs)
   # skips __init__: a lazy tensor holds a recipe, _lazy = (op, kwargs, inputs), and no data (_buf) until lazy.realize runs it
   out = Tensor.__new__(Tensor)
-  out._buf, out._lazy = None, (op, kwargs, [p if p._buf is None else p._buf for p in parents])
+  out._buf = None
+  out._lazy = (op, kwargs, [p if p._buf is None else p._buf for p in parents])
   out._shape = tuple(op.out_shape(*[tuple(p.shape) for p in parents], **kwargs))
   out._dtype = dtype if xp.is_float(dtype) else xp.float32  # Tensor() makes ints and bools float32
-  out.device, out.requires_grad, out.grad, out._ctx = device, False, None, None
+  out.device = device
+  out.grad = None
+  out.requires_grad, out._ctx = False, None
   if grad_enabled() and fn.differentiable and any(op.needs_grad):
     out.requires_grad = True
     out._ctx = op
@@ -75,8 +78,11 @@ def _apply(fn, *parents, **kwargs):
 def _broadcast(tensors, shape=()):
   """Expands only tensors that need a gradient, since Expand's backward sums it back; constants broadcast free."""
   shape = np.broadcast_shapes(shape, *(t.shape for t in tensors))
-  return [t.expand(shape) if grad_enabled() and t.requires_grad and t.shape != shape else t
-          for t in tensors]
+  out = []
+  for t in tensors:
+    needs_expand = grad_enabled() and t.requires_grad and t.shape != shape
+    out.append(t.expand(shape) if needs_expand else t)
+  return out
 
 
 # every node `root` depends on, each placed after its inputs; inputs(node) lists the inputs to follow
@@ -220,7 +226,8 @@ class Tensor:
   def expand(self, *shape):
     """Broadcast to `shape`, adding leading dims if needed."""
     shape = _dims(shape)
-    x = self.reshape((1,) * (len(shape) - self.ndim) + self.shape) if self.ndim < len(shape) else self
+    missing = len(shape) - self.ndim
+    x = self.reshape((1,) * missing + self.shape) if missing > 0 else self
     return _apply(mlops.Expand, x, shape=shape)
 
   def squeeze(self, axis=None):
@@ -240,9 +247,13 @@ class Tensor:
     key = tuple(map(on_device, key)) if isinstance(key, tuple) else on_device(key)
     return _apply(mlops.Index, self, key=key)
 
-  def im2col(self, kh, kw, stride=1, padding=0):
+  def im2col(self, kh, kw, stride=1, padding=0, dilation=1):
     """(N, C, H, W) -> (N*OH*OW, C*kh*kw) patch rows, the input to a conv-as-matmul."""
-    return _apply(mlops.Im2col, self, kh=kh, kw=kw, stride=stride, padding=padding)
+    return _apply(mlops.Im2col, self, kh=kh, kw=kw, stride=stride, padding=padding, dilation=dilation)
+
+  def col2im(self, shape, kh, kw, stride=1, padding=0):
+    """Patch rows -> an image of `shape` (N, C, H, W), summing where patches overlap."""
+    return _apply(mlops.Col2im, self, shape=shape, kh=kh, kw=kw, stride=stride, padding=padding)
 
   def cast(self, dtype):
     """Convert to `dtype` ("float32", "bfloat16", ...); the gradient comes back in the old dtype."""
@@ -309,7 +320,6 @@ class Tensor:
   def detach(self):
     """Return a tensor sharing this data but cut out of the graph."""
     return Tensor(self.data, device=self.device)
-
 
   def to(self, device=None, dtype=None):
     """This tensor outside the graph, on `device` in `dtype` ("bfloat16", ...); None keeps the current one."""

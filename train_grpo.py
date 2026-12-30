@@ -37,7 +37,7 @@ def sample_replies(model, tok, questions, group, max_new, temperature, eos):
 
 
 def group_advantages(rewards, group, eps=1e-6):
-  r =np.asarray(rewards, dtype=np.float32).reshape(-1, group)
+  r = np.asarray(rewards, dtype=np.float32).reshape(-1, group)
   return ((r - r.mean(axis=1, keepdims=True)) / (r.std(axis=1, keepdims=True) + eps)).reshape(-1)
 
 

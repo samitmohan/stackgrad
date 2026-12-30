@@ -1,4 +1,6 @@
 import json
+import os
+from pathlib import Path
 
 import numpy as np
 
@@ -25,3 +27,25 @@ def iter_safetensors(path):
     else:
       arr = np.array(b.view(_DTYPES[info["dtype"]]))
     yield name, arr.reshape(info["shape"])
+
+
+def save_training(path, model, optimizer, step):
+  """Everything a run needs to continue as if it never stopped: weights, optimizer state, step, and the random state."""
+  _, keys, position, has_gauss, gauss = np.random.get_state()
+  state = {f"model.{k}": v for k, v in model.state_dict().items()}
+  state.update({f"optimizer.{k}": v for k, v in optimizer.state_dict().items()})
+  path = Path(path)
+  tmp = path.with_name(path.name + ".tmp.npz")
+  np.savez(tmp, step=step, rng_keys=keys, rng_rest=np.array([position, has_gauss, gauss]), **state)
+  os.replace(tmp, path)  # a crash while writing leaves the old file whole
+
+
+def load_training(path, model, optimizer):
+  """Restores save_training's file in place and returns the step it was saved at."""
+  with np.load(path) as data:
+    state = {k: data[k] for k in data.files}
+  for part, target in (("model.", model), ("optimizer.", optimizer)):
+    target.load_state_dict({k[len(part):]: v for k, v in state.items() if k.startswith(part)})
+  position, has_gauss, gauss = state["rng_rest"]
+  np.random.set_state(("MT19937", state["rng_keys"], int(position), int(has_gauss), float(gauss)))
+  return int(state["step"])

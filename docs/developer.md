@@ -6,14 +6,20 @@
 stackgrad/
   tensor.py       Tensor: records ops lazily, backward() walks them in reverse
   lazy.py         realize(): runs a recorded graph, chains of elementwise ops as one compiled call
-  mlops.py        the 20 primitives, each with forward, backward, out_shape and out_dtype
+  micrograd.py    backpropagation on single numbers, the place to start reading
+  mlops.py        the 22 primitives, each with forward, backward, out_shape and out_dtype
   backend/        cpu.py (NumPy), metal.py (MLX), cuda.py (CuPy), and the Metal and Triton kernels
-  module.py layers.py conv.py attention.py functional.py loss.py optim.py data.py
+  module.py layers.py conv.py rnn.py moe.py attention.py functional.py loss.py optim.py data.py
   gpt.py qwen3.py tokenizer.py state.py lora.py quant.py sampling.py speculative.py
-  serve/          paged KV cache, scheduler, engine, and the FastAPI server
-apps/             rag.py and agent.py, clients of the server
+  align.py structured.py parallel.py count.py
+                  preference losses, constrained output, simulated multi-GPU training, size estimates
+  serve/          paged KV cache, prefix cache, scheduler, engine, latency metrics, and the FastAPI server
+  vision/         image ops, boxes, detection, tracking, and ResNet, ViT, U-Net, VAE
+  ml/             linear models, trees, clustering, metrics, data preparation, statistics, monitoring
+  text/           chunking and keyword search, retrieval and text scores, word2vec
+apps/             rag.py and agent.py, clients of the server; tools.py and mcp_server.py, tool calls made safe
 train_*.py        TinyStories pretraining, LoRA, GRPO
-examples/         GPT-2 and Stable Diffusion v1.5, one file each
+examples/         GPT-2, Stable Diffusion v1.5, five MNIST networks, and an object detector, one file each
 tests/            each piece against its reference: PyTorch, transformers, diffusers, finite differences
 bench/ scripts/   the measurements; results land in bench/results/
 ```
@@ -34,12 +40,16 @@ run anything.
 uv run python test_grads.py                    # every gradient against finite differences
 uv run python tests/parity.py                  # every op and layer against PyTorch
 uv run python tests/lazy.py                    # ops record without running, each runs once
+uv run python tests/layers.py                  # losses, convolutions, recurrent layers, MoE against PyTorch
+uv run python tests/vision.py                  # boxes, detection, tracking, vision models
+uv run python tests/ml.py                      # classic ML, metrics, statistics
+uv run python tests/llm.py                     # preference losses, parallelism, prefix cache, structured output
+uv run python tests/text.py                    # search, scores, tools, the MCP server
 uv run python tests/backends.py --device metal # the backend against NumPy
 uv run ruff check stackgrad tests bench scripts examples apps train_gpt.py train_lora.py train_grpo.py test_grads.py
 ```
 
-CI runs these on every push, and fails when the `stackgrad/` package grows past its line budget
-(`scripts/lines.py --max`).
+CI runs all of these except the Metal one on every push. `scripts/lines.py` counts the lines of each part.
 
 ## Reproducing the write-up
 

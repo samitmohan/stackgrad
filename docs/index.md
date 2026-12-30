@@ -20,6 +20,8 @@ nothing until you read the result.
 * stackgrad has a [neural network library](nn.md) with layers, losses, optimizers, and load/save.
 * stackgrad runs on three [backends](runtime.md): NumPy, MLX on Apple's GPU, and CuPy on NVIDIA's, with attention
   kernels written in Metal and Triton.
+* [Vision, classic ML, and text](library.md) modules cover the rest of an ML interview, and the [reading map](weeks.md) puts
+  them in order.
 * To see what training looks like, read `train_gpt.py`.
 
 ## Differences from PyTorch
@@ -32,7 +34,7 @@ runs every recorded op the result depends on, once each.
 
 ### every gradient lives in one file
 
-`stackgrad/mlops.py` defines 20 primitives (Add, Mul, Matmul, Sum, Reshape, Where, and the rest), each with a forward
+`stackgrad/mlops.py` defines 22 primitives (Add, Mul, Matmul, Sum, Reshape, Where, and the rest), each with a forward
 and a backward. Every other op composes them: `relu` is a `Less` and a `Where`, so it never defines a gradient.
 
 ### devices are strings
