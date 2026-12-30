@@ -10,13 +10,12 @@ class LinearRegression:
     self.l2 = l2
 
   def fit(self, X, y):
-    # centering both sides lets us solve for w alone; the bias then puts the means back, and is never penalized
-    x_mean, y_mean = X.mean(axis=0), y.mean()
-    Xc, yc = X - x_mean, y - y_mean
-    # the loss is flat where X^T (X w - y) + l2 w = 0: the errors have nothing left that any feature could explain
-    A = Xc.T @ Xc + self.l2 * np.eye(X.shape[1])
-    self.w = np.linalg.lstsq(A, Xc.T @ yc, rcond=None)[0]  # lstsq and not solve: two copies of a feature make A singular
-    self.b = y_mean - x_mean @ self.w
+    # the error is smallest where its gradient, X^T (X w - y) + l2 w, is 0. Rearranged: (X^T X + l2 I) w = X^T y
+    X = np.column_stack([X, np.ones(len(X))])  # a feature that is always 1, so its weight is the bias
+    penalty = self.l2 * np.eye(X.shape[1])
+    penalty[-1, -1] = 0                        # the bias only shifts the line, so leave it free
+    w = np.linalg.solve(X.T @ X + penalty, X.T @ y)  # shortcut: no single answer if one feature repeats another, set l2 above 0 then
+    self.w, self.b = w[:-1], w[-1]
     return self
 
   def predict(self, X):
